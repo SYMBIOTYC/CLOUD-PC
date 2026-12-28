@@ -4,8 +4,9 @@ import { SessionRouter } from "./session-router.mjs";
 
 const SESSION_PATH = /^\/v1\/sessions\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})(\/.*)?$/;
 const CHECKPOINT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const MAX_CHUNK_BYTES = 8 * 1024 * 1024;
-const MAX_CHUNKS = 512;
+const MAX_CHUNK_BYTES = 7 * 1024 * 1024;
+const MAX_CHUNKS = 128;
+const MAX_SESSION_BYTES = 896 * 1024 * 1024;
 
 function json(status, body) {
   return Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -33,8 +34,9 @@ async function checkpointCrypto(env, keyId = env.CHECKPOINT_ENCRYPTION_ACTIVE_KE
   return { key, keyId };
 }
 
-function objectKey(sessionId, checkpointId, index) {
-  return `cloud-pc/v1/${sessionId}/snapshots/${checkpointId}/chunks/${String(index).padStart(6, "0")}`;
+function quotaStub(env) {
+  if (!env.CHECKPOINT_QUOTA) throw new Error("CHECKPOINT_QUOTA_UNAVAILABLE");
+  return env.CHECKPOINT_QUOTA.get(env.CHECKPOINT_QUOTA.idFromName("global"));
 }
 
 function safeId(value) {
@@ -160,7 +162,7 @@ async function handleRoute(request, env, sessionId, stub) {
   return stub.fetch(internal);
 }
 
-async function uploadChunk(request, env, sessionId, checkpointId, index) {
+async function uploadChunk(request, env, sessionId, checkpointId, index, stub) {
   if (request.method !== "PUT") return json(405, { error: "METHOD_NOT_ALLOWED" });
   if (!safeId(checkpointId) || !Number.isSafeInteger(index) || index < 0 || index >= MAX_CHUNKS) {
     return json(422, { error: "CHECKPOINT_CHUNK_ID_INVALID" });
@@ -174,7 +176,8 @@ async function uploadChunk(request, env, sessionId, checkpointId, index) {
   let plaintext;
   try { plaintext = await readBodyLimited(request, MAX_CHUNK_BYTES); }
   catch (error) { return json(413, { error: error.message }); }
-  if (!plaintext.byteLength || plaintext.byteLength > MAX_CHUNK_BYTES) {
+  if (!plaintext.byteLength || plaintext.byteLength > MAX_CHUNK_BYTES ||
+      index < MAX_CHUNKS - 1 && plaintext.byteLength !== MAX_CHUNK_BYTES) {
     return json(413, { error: "CHECKPOINT_CHUNK_SIZE_INVALID" });
   }
   const digest = createHash("sha256").update(plaintext).digest("hex");
@@ -187,26 +190,42 @@ async function uploadChunk(request, env, sessionId, checkpointId, index) {
   catch (error) { return json(503, { error: error.message }); }
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const aad = new TextEncoder().encode(`${sessionId}:${checkpointId}:${index}`);
-  const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, cryptoInfo.key, plaintext);
-  const objectName = objectKey(sessionId, checkpointId, index);
-  const metadata = {
-    sessionId, checkpointId, index: String(index), workerId: lease.workerId,
-    leaseEpoch: String(lease.leaseEpoch), sha256: digest,
-    iv: btoa(String.fromCharCode(...iv)), keyId: cryptoInfo.keyId
-  };
-  const result = await env.CHECKPOINTS.put(objectName, ciphertext, {
-    onlyIf: { etagDoesNotMatch: "*" },
-    customMetadata: metadata,
-    httpMetadata: { contentType: "application/octet-stream", cacheControl: "private, no-store" }
-  });
-  if (result) return json(201, { stored: true, index, sha256: digest });
-  const existing = await env.CHECKPOINTS.head(objectName);
-  if (existing?.customMetadata?.sha256 === digest &&
-      existing?.customMetadata?.workerId === lease.workerId &&
-      existing?.customMetadata?.leaseEpoch === String(lease.leaseEpoch)) {
-    return json(200, { stored: true, replayed: true, index, sha256: digest });
+  const ciphertext = new Uint8Array(await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: aad }, cryptoInfo.key, plaintext
+  ));
+
+  let quota;
+  try { quota = quotaStub(env); }
+  catch (error) { return json(503, { error: error.message }); }
+  const reservation = await quota.fetch(new Request("https://quota.internal/reserve", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sessionId, checkpointId, index, bytes: ciphertext.byteLength })
+  }));
+  const reservationBody = await reservation.json();
+  if (!reservation.ok) return json(reservation.status, reservationBody);
+
+  const stored = await stub.fetch(new Request(
+    `https://session.internal/_checkpoint/${checkpointId}/chunks/${index}?session=${encodeURIComponent(sessionId)}`,
+    {
+      method: "PUT",
+      headers: {
+        "x-chunk-sha256": digest,
+        "x-chunk-iv": btoa(String.fromCharCode(...iv)),
+        "x-chunk-key-id": cryptoInfo.keyId,
+        "x-worker-id": lease.workerId,
+        "x-lease-epoch": String(lease.leaseEpoch),
+        "x-chunk-bytes": String(plaintext.byteLength)
+      },
+      body: ciphertext
+    }
+  ));
+  if (!stored.ok && !reservationBody.replayed) {
+    await quota.fetch(new Request("https://quota.internal/release", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId, checkpointId, index })
+    })).catch(() => {});
   }
-  return json(409, { error: "CHECKPOINT_CHUNK_CONFLICT" });
+  return stored;
 }
 
 async function commitCheckpoint(request, env, sessionId, checkpointId, stub) {
@@ -227,22 +246,6 @@ async function commitCheckpoint(request, env, sessionId, checkpointId, stub) {
   try { await requireLease(env, request, sessionId); }
   catch (error) { return json(error.message === "SESSION_LEASE_STALE" ? 409 : 401, { error: error.message }); }
 
-  for (let start = 0; start < body.chunkCount; start += 16) {
-    const end = Math.min(start + 16, body.chunkCount);
-    const objects = await Promise.all(Array.from({ length: end - start }, (_, offset) =>
-      env.CHECKPOINTS.head(objectKey(sessionId, checkpointId, start + offset))
-    ));
-    for (let offset = 0; offset < objects.length; offset += 1) {
-      const metadata = objects[offset]?.customMetadata;
-      if (!metadata || metadata.sessionId !== sessionId ||
-          metadata.checkpointId !== checkpointId ||
-          metadata.workerId !== workerId || metadata.leaseEpoch !== String(leaseEpoch) ||
-          metadata.index !== String(start + offset)) {
-        return json(409, { error: "CHECKPOINT_CHUNK_MISSING_OR_STALE", index: start + offset });
-      }
-    }
-  }
-
   const manifest = {
     schemaVersion: 1, sessionId, checkpointId, workerId, leaseEpoch,
     archiveSha256: body.archiveSha256, chunkCount: body.chunkCount,
@@ -253,7 +256,18 @@ async function commitCheckpoint(request, env, sessionId, checkpointId, stub) {
     `https://session.internal/_checkpoint/commit?session=${encodeURIComponent(sessionId)}`,
     { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(manifest) }
   ));
-  return response;
+  if (!response.ok) return response;
+  const committed = await response.json();
+  let quotaPrunePending = false;
+  try {
+    const quota = quotaStub(env);
+    const pruned = await quota.fetch(new Request("https://quota.internal/prune", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId, keepCheckpointId: checkpointId })
+    }));
+    quotaPrunePending = !pruned.ok;
+  } catch { quotaPrunePending = true; }
+  return json(response.status, { ...committed, quotaPrunePending });
 }
 
 function buildBackendHeaders(request, route) {
@@ -349,35 +363,45 @@ async function checkpointManifest(request, env, sessionId, checkpointId, stub) {
   return stub.fetch(new Request(`https://session.internal/_checkpoint/${checkpointId}?session=${encodeURIComponent(sessionId)}`));
 }
 
-async function downloadChunk(request, env, sessionId, checkpointId, index) {
+async function downloadChunk(request, env, sessionId, checkpointId, index, stub) {
   if (request.method !== "GET" || !safeId(checkpointId) || !Number.isSafeInteger(index) || index < 0 || index >= MAX_CHUNKS) {
     return json(405, { error: "METHOD_NOT_ALLOWED" });
   }
   try { await requireLease(env, request, sessionId); }
   catch (error) { return json(error.message === "SESSION_LEASE_STALE" ? 409 : 401, { error: error.message }); }
-  const object = await env.CHECKPOINTS.get(objectKey(sessionId, checkpointId, index));
-  if (!object) return json(404, { error: "CHECKPOINT_CHUNK_NOT_FOUND" });
-  const metadata = object.customMetadata || {};
-  if (metadata.sessionId !== sessionId || metadata.checkpointId !== checkpointId ||
-      metadata.index !== String(index) || !/^[a-f0-9]{64}$/.test(metadata.sha256 || "") ||
-      typeof metadata.keyId !== "string" || !/^[A-Za-z0-9._-]{1,64}$/.test(metadata.keyId)) {
+
+  const stored = await stub.fetch(new Request(
+    `https://session.internal/_checkpoint/${checkpointId}/chunks/${index}?session=${encodeURIComponent(sessionId)}`
+  ));
+  if (!stored.ok) return stored;
+  const sha256 = stored.headers.get("x-chunk-sha256") || "";
+  const ivText = stored.headers.get("x-chunk-iv") || "";
+  const keyId = stored.headers.get("x-chunk-key-id") || "";
+  const byteCount = Number(stored.headers.get("x-chunk-bytes"));
+  if (!/^[a-f0-9]{64}$/.test(sha256) || !/^[A-Za-z0-9+/]{16}$/.test(ivText) ||
+      !/^[A-Za-z0-9._-]{1,64}$/.test(keyId) || !Number.isSafeInteger(byteCount) ||
+      byteCount < 1 || byteCount > MAX_CHUNK_BYTES) {
     return json(409, { error: "CHECKPOINT_CHUNK_METADATA_INVALID" });
   }
   let cryptoInfo;
-  try { cryptoInfo = await checkpointCrypto(env, metadata.keyId); }
+  try { cryptoInfo = await checkpointCrypto(env, keyId); }
   catch (error) { return json(503, { error: error.message }); }
-  const ciphertext = await object.arrayBuffer();
-  const iv = Uint8Array.from(atob(metadata.iv || ""), c => c.charCodeAt(0));
-  if (iv.byteLength !== 12) return json(409, { error: "CHECKPOINT_CHUNK_METADATA_INVALID" });
+  const ciphertext = await stored.arrayBuffer();
+  const iv = Uint8Array.from(atob(ivText), c => c.charCodeAt(0));
+  if (iv.byteLength !== 12 || ciphertext.byteLength !== byteCount + 16) {
+    return json(409, { error: "CHECKPOINT_CHUNK_METADATA_INVALID" });
+  }
   const aad = new TextEncoder().encode(`${sessionId}:${checkpointId}:${index}`);
   let plaintext;
   try {
-    plaintext = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, cryptoInfo.key, ciphertext));
+    plaintext = new Uint8Array(await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv, additionalData: aad }, cryptoInfo.key, ciphertext
+    ));
   } catch {
     return json(409, { error: "CHECKPOINT_CHUNK_AUTHENTICATION_FAILED" });
   }
   const digest = createHash("sha256").update(plaintext).digest("hex");
-  if (digest !== metadata.sha256) return json(409, { error: "CHECKPOINT_CHUNK_DIGEST_MISMATCH" });
+  if (digest !== sha256) return json(409, { error: "CHECKPOINT_CHUNK_DIGEST_MISMATCH" });
   return new Response(plaintext, {
     status: 200,
     headers: {
@@ -398,7 +422,7 @@ export default {
       return json(200, {
         status: "ok",
         service: "cloud-pc-session-gateway",
-        checkpointStorage: Boolean(env.CHECKPOINTS),
+        checkpointStorage: Boolean(env.SESSION_ROUTER && env.CHECKPOINT_QUOTA),
         groupLeaseAuthority: Boolean(env.GROUP && env.GROUP_INTERNAL_TOKEN),
         accessConfigured: Boolean(env.ACCESS_TEAM_DOMAIN && env.ACCESS_AUD),
         routeConfigured: Boolean(env.SESSION_ROUTER)
@@ -424,7 +448,7 @@ export default {
 
     const uploadMatch = suffix.match(/^\/checkpoints\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/chunks\/(\d{1,3})$/);
     if (uploadMatch && request.method === "PUT") {
-      return uploadChunk(request, env, sessionId, uploadMatch[1], Number(uploadMatch[2]));
+      return uploadChunk(request, env, sessionId, uploadMatch[1], Number(uploadMatch[2]), stub);
     }
     const commitMatch = suffix.match(/^\/checkpoints\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/commit$/);
     if (commitMatch && request.method === "POST") {
@@ -436,7 +460,7 @@ export default {
     }
     const downloadMatch = suffix.match(/^\/checkpoints\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/chunks\/(\d{1,3})$/);
     if (downloadMatch && request.method === "GET") {
-      return downloadChunk(request, env, sessionId, downloadMatch[1], Number(downloadMatch[2]));
+      return downloadChunk(request, env, sessionId, downloadMatch[1], Number(downloadMatch[2]), stub);
     }
 
     if (suffix === "/proxy" || suffix.startsWith("/proxy/")) {
