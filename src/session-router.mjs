@@ -66,6 +66,43 @@ export class SessionRouter {
 
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname === "/_checkpoint/commit" && request.method === "POST") {
+      let manifest;
+      try { manifest = await request.json(); }
+      catch { return json(400, { error: "INVALID_JSON" }); }
+      if (!manifest || manifest.schemaVersion !== 1 ||
+          !SESSION_ID.test(manifest.sessionId || "") ||
+          !SESSION_ID.test(manifest.checkpointId || "") ||
+          !WORKER_ID.test(manifest.workerId || "") ||
+          !Number.isSafeInteger(manifest.leaseEpoch) || manifest.leaseEpoch < 1 ||
+          !Number.isSafeInteger(manifest.chunkCount) || manifest.chunkCount < 1 || manifest.chunkCount > 512 ||
+          !/^[a-f0-9]{64}$/.test(manifest.archiveSha256 || "") ||
+          manifest.encryption !== "AES-256-GCM") {
+        return json(422, { error: "CHECKPOINT_MANIFEST_INVALID" });
+      }
+      if (url.searchParams.get("session") !== manifest.sessionId) {
+        return json(422, { error: "CHECKPOINT_SESSION_MISMATCH" });
+      }
+      const key = "checkpoint:" + manifest.checkpointId;
+      const result = await this.state.storage.transaction(async txn => {
+        const existing = await txn.get(key);
+        if (existing) {
+          if (existing.sessionId === manifest.sessionId &&
+              existing.archiveSha256 === manifest.archiveSha256 &&
+              existing.chunkCount === manifest.chunkCount) return "replayed";
+          return "conflict";
+        }
+        await txn.put(key, manifest);
+        return "created";
+      });
+      if (result === "conflict") return json(409, { error: "CHECKPOINT_ID_CONFLICT" });
+      return json(result === "created" ? 201 : 200, { committed: true, replayed: result === "replayed" });
+    }
+    const checkpointMatch = url.pathname.match(/^\/_checkpoint\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/);
+    if (request.method === "GET" && checkpointMatch) {
+      const manifest = await this.state.storage.get("checkpoint:" + checkpointMatch[1]);
+      return manifest ? json(200, manifest) : json(404, { error: "CHECKPOINT_NOT_FOUND" });
+    }
     if (url.pathname === "/_route" && request.method === "PUT") return this.updateRoute(request);
     if (url.pathname === "/_route" && request.method === "GET") {
       const route = await this.state.storage.get("route");
