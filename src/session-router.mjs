@@ -5,6 +5,7 @@ const MAX_CHUNKS = 64;
 const MAX_SESSION_BYTES = 448 * 1024 * 1024;
 
 function chunkKey(checkpointId, index) { return `snapshot:${checkpointId}:chunk:${String(index).padStart(3, "0")}`; }
+function chunkMetaKey(checkpointId, index) { return `snapshot-meta:${checkpointId}:chunk:${String(index).padStart(3, "0")}`; }
 
 function json(status, body) {
   return Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -95,30 +96,31 @@ export class SessionRouter {
     }
     const metadata = { sessionId, checkpointId, index, workerId, leaseEpoch, sha256, iv, keyId, bytes };
     const key = chunkKey(checkpointId, index);
+    const metadataKey = chunkMetaKey(checkpointId, index);
     const result = await this.state.storage.transaction(async txn => {
       if (await txn.get("checkpoint:" + checkpointId)) return "committed";
-      const existing = await txn.get(key);
+      const existing = await txn.get(metadataKey);
       if (existing) {
-        const old = existing.metadata;
-        return old.sessionId === sessionId && old.sha256 === sha256 &&
-          old.workerId === workerId && old.leaseEpoch === leaseEpoch && old.bytes === bytes
+        return existing.sessionId === sessionId && existing.sha256 === sha256 &&
+          existing.workerId === workerId && existing.leaseEpoch === leaseEpoch && existing.bytes === bytes
           ? "replayed" : "conflict";
       }
       metadata.createdAt = Date.now();
       const latest = await txn.get("latest-checkpoint");
-      const all = await txn.list({ prefix: "snapshot:" });
+      const all = await txn.list({ prefix: "snapshot-meta:" });
       let storedBytes = 0;
-      for (const [storedKey, value] of all) {
-        const oldMeta = value.metadata || {};
+      for (const [storedMetaKey, oldMeta] of all) {
         if (Date.now() - Number(oldMeta.createdAt || 0) > 24 * 60 * 60 * 1000 &&
             oldMeta.checkpointId !== latest?.checkpointId) {
-          await txn.delete(storedKey);
+          await txn.delete(storedMetaKey);
+          await txn.delete(chunkKey(oldMeta.checkpointId, oldMeta.index));
           continue;
         }
         storedBytes += Number(oldMeta.bytes || 0) + 16;
       }
       if (storedBytes + ciphertext.byteLength > MAX_SESSION_BYTES * 2) return "storage-quota";
-      await txn.put(key, { ciphertext, metadata });
+      await txn.put(key, ciphertext);
+      await txn.put(metadataKey, metadata);
       return "stored";
     });
     if (result === "committed") return json(409, { error: "CHECKPOINT_ALREADY_COMMITTED" });
@@ -133,16 +135,18 @@ export class SessionRouter {
         !Number.isSafeInteger(index) || index < 0 || index >= MAX_CHUNKS) {
       return json(422, { error: "CHECKPOINT_CHUNK_ID_INVALID" });
     }
-    const value = await this.state.storage.get(chunkKey(checkpointId, index));
-    if (!value || value.metadata?.sessionId !== sessionId) return json(404, { error: "CHECKPOINT_CHUNK_NOT_FOUND" });
-    return new Response(value.ciphertext, {
+    const metadata = await this.state.storage.get(chunkMetaKey(checkpointId, index));
+    if (!metadata || metadata.sessionId !== sessionId) return json(404, { error: "CHECKPOINT_CHUNK_NOT_FOUND" });
+    const ciphertext = await this.state.storage.get(chunkKey(checkpointId, index));
+    if (!ciphertext) return json(404, { error: "CHECKPOINT_CHUNK_NOT_FOUND" });
+    return new Response(ciphertext, {
       status: 200,
       headers: {
         "content-type": "application/octet-stream",
-        "x-chunk-sha256": value.metadata.sha256,
-        "x-chunk-iv": value.metadata.iv,
-        "x-chunk-key-id": value.metadata.keyId,
-        "x-chunk-bytes": String(value.metadata.bytes),
+        "x-chunk-sha256": metadata.sha256,
+        "x-chunk-iv": metadata.iv,
+        "x-chunk-key-id": metadata.keyId,
+        "x-chunk-bytes": String(metadata.bytes),
         "cache-control": "private, no-store"
       }
     });
@@ -185,8 +189,7 @@ export class SessionRouter {
 
         let totalBytes = 0;
         for (let index = 0; index < manifest.chunkCount; index += 1) {
-          const chunk = await txn.get(chunkKey(manifest.checkpointId, index));
-          const metadata = chunk?.metadata;
+          const metadata = await txn.get(chunkMetaKey(manifest.checkpointId, index));
           if (!metadata || metadata.sessionId !== manifest.sessionId ||
               metadata.checkpointId !== manifest.checkpointId ||
               metadata.index !== index || metadata.workerId !== manifest.workerId ||
@@ -203,6 +206,7 @@ export class SessionRouter {
         if (previous?.sessionId === manifest.sessionId && previous.checkpointId !== manifest.checkpointId) {
           for (let index = 0; index < previous.chunkCount; index += 1) {
             await txn.delete(chunkKey(previous.checkpointId, index));
+            await txn.delete(chunkMetaKey(previous.checkpointId, index));
           }
           await txn.delete("checkpoint:" + previous.checkpointId);
         }
