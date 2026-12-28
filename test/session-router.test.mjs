@@ -1,0 +1,141 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { SessionRouter } from "../src/session-router.mjs";
+
+function storage() {
+  const values = new Map();
+  return {
+    values,
+    async get(key) { return values.get(key) ?? null; },
+    async put(key, value) { values.set(key, structuredClone(value)); },
+    async transaction(fn) {
+      const draft = new Map(values);
+      const txn = {
+        get: async key => draft.get(key) ?? null,
+        put: async (key, value) => draft.set(key, structuredClone(value))
+      };
+      const result = await fn(txn);
+      values.clear();
+      for (const [key, value] of draft) values.set(key, value);
+      return result;
+    }
+  };
+}
+
+function env({ valid = true, fetchImpl } = {}) {
+  return {
+    BACKEND_HOST_SUFFIXES: "workers.dev",
+    GROUP_INTERNAL_TOKEN: "x".repeat(48),
+    GROUP: {
+      async fetch(_url, init) {
+        const body = JSON.parse(init.body);
+        assert.equal(body.session_id, "session-a");
+        assert.equal(body.worker_id, "worker-a");
+        assert.equal(body.lease_epoch, 4);
+        return Response.json(valid ? {
+          valid: true,
+          lease: { expires_at: "2026-12-28T10:01:00.000Z" }
+        } : { valid: false, lease: null });
+      }
+    },
+    FETCH: fetchImpl
+  };
+}
+
+test("route promotion stores authoritative GROUP lease expiry and increments generation", async () => {
+  const router = new SessionRouter({ storage: storage() }, env());
+  const response = await router.fetch(new Request("https://do.internal/_route", {
+    method: "PUT", headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      sessionId: "session-a", workerId: "worker-a", leaseEpoch: 4,
+      backendUrl: "https://runner.workers.dev", expectedGeneration: 0
+    })
+  }));
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    active: true, generation: 1, workerId: "worker-a", leaseEpoch: 4
+  });
+  const status = await router.fetch(new Request("https://do.internal/_route"));
+  assert.deepEqual(await status.json(), { active: true, generation: 1 });
+});
+
+test("route promotion rejects stale GROUP lease and leaves route unchanged", async () => {
+  const store = storage();
+  const router = new SessionRouter({ storage: store }, env({ valid: false }));
+  const response = await router.fetch(new Request("https://do.internal/_route", {
+    method: "PUT", headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      sessionId: "session-a", workerId: "worker-a", leaseEpoch: 4,
+      backendUrl: "https://runner.workers.dev", expectedGeneration: 0
+    })
+  }));
+  assert.equal(response.status, 409);
+  assert.equal(await store.get("route"), null);
+});
+
+test("route promotion rejects unapproved backend origins", async () => {
+  const router = new SessionRouter({ storage: storage() }, env());
+  const response = await router.fetch(new Request("https://do.internal/_route", {
+    method: "PUT", headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      sessionId: "session-a", workerId: "worker-a", leaseEpoch: 4,
+      backendUrl: "https://evil.example", expectedGeneration: 0
+    })
+  }));
+  assert.equal(response.status, 422);
+  assert.equal((await response.json()).error, "BACKEND_HOST_NOT_ALLOWED");
+});
+
+test("route promotion uses compare-and-swap generation", async () => {
+  const store = storage();
+  const router = new SessionRouter({ storage: store }, env());
+  await store.put("route", {
+    sessionId: "session-a", workerId: "worker-a", leaseEpoch: 4,
+    backendUrl: "https://runner.workers.dev", generation: 2,
+    leaseExpiresAt: "2026-12-28T10:01:00.000Z"
+  });
+  const response = await router.fetch(new Request("https://do.internal/_route", {
+    method: "PUT", headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      sessionId: "session-a", workerId: "worker-a", leaseEpoch: 4,
+      backendUrl: "https://runner.workers.dev", expectedGeneration: 1
+    })
+  }));
+  assert.equal(response.status, 409);
+  assert.equal((await store.get("route")).generation, 2);
+});
+
+test("proxy routes new requests to the current backend and forwards generation metadata", async () => {
+  let forwarded;
+  const router = new SessionRouter({ storage: storage() }, env({
+    fetchImpl: async request => {
+      forwarded = request;
+      return new Response("ok");
+    }
+  }));
+  await router.state.storage.put("route", {
+    sessionId: "session-a", workerId: "worker-a", leaseEpoch: 4,
+    backendUrl: "https://runner.workers.dev", generation: 3,
+    leaseExpiresAt: "2026-12-28T10:01:00.000Z"
+  });
+  const response = await router.fetch(new Request("https://do.internal/proxy/desktop?view=1", {
+    headers: { "cf-access-jwt-assertion": "sensitive", "x-test": "pass" }
+  }));
+  assert.equal(await response.text(), "ok");
+  assert.equal(forwarded.url, "https://runner.workers.dev/desktop?view=1");
+  assert.equal(forwarded.headers.get("x-cloud-pc-generation"), "3");
+  assert.equal(forwarded.headers.get("x-cloud-pc-lease-epoch"), "4");
+  assert.equal(forwarded.headers.get("cf-access-jwt-assertion"), null);
+});
+
+test("proxy fails closed when GROUP no longer recognizes the lease", async () => {
+  const store = storage();
+  await store.put("route", {
+    sessionId: "session-a", workerId: "worker-a", leaseEpoch: 4,
+    backendUrl: "https://runner.workers.dev", generation: 1,
+    leaseExpiresAt: "2026-12-28T10:01:00.000Z"
+  });
+  const router = new SessionRouter({ storage: store }, env({ valid: false }));
+  const response = await router.fetch(new Request("https://do.internal/proxy/"));
+  assert.equal(response.status, 409);
+});
