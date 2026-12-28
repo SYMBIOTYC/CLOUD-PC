@@ -1,0 +1,326 @@
+import { createHash } from "node:crypto";
+import { requireCloudflareAccess } from "./cloudflare-access.mjs";
+import { SessionRouter } from "./session-router.mjs";
+
+const SESSION_PATH = /^\/v1\/sessions\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})(\/.*)?$/;
+const CHECKPOINT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const MAX_CHUNK_BYTES = 8 * 1024 * 1024;
+const MAX_CHUNKS = 512;
+
+function json(status, body) {
+  return Response.json(body, { status, headers: { "cache-control": "no-store" } });
+}
+
+function decodeKey(value) {
+  if (typeof value !== "string" || !/^[A-Za-z0-9+/]{43}=$/.test(value)) {
+    throw new Error("CHECKPOINT_KEY_NOT_CONFIGURED");
+  }
+  const bytes = Uint8Array.from(atob(value), c => c.charCodeAt(0));
+  if (bytes.byteLength !== 32) throw new Error("CHECKPOINT_KEY_NOT_CONFIGURED");
+  return bytes;
+}
+
+async function checkpointCrypto(env) {
+  const raw = decodeKey(env.CHECKPOINT_ENCRYPTION_KEY);
+  const key = await crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  return key;
+}
+
+function objectKey(sessionId, checkpointId, index) {
+  return `cloud-pc/v1/${sessionId}/snapshots/${checkpointId}/chunks/${String(index).padStart(6, "0")}`;
+}
+
+function safeId(value) {
+  return typeof value === "string" && CHECKPOINT_ID.test(value);
+}
+
+function workerToken(request) {
+  const value = request.headers.get("x-worker-authorization") || "";
+  return /^Bearer [A-Za-z0-9_.-]{1,8192}$/.test(value) ? value : null;
+}
+
+async function groupCall(env, action, body, token = null) {
+  if (!env?.GROUP || typeof env.GROUP.fetch !== "function" ||
+      typeof env.GROUP_INTERNAL_TOKEN !== "string" || env.GROUP_INTERNAL_TOKEN.length < 32) {
+    throw new Error("GROUP_LEASE_AUTHORITY_UNAVAILABLE");
+  }
+  const headers = {
+    "content-type": "application/json",
+    "x-cloud-pc-internal-token": env.GROUP_INTERNAL_TOKEN
+  };
+  if (token) headers["x-worker-authorization"] = token;
+  const response = await env.GROUP.fetch(`https://group.internal/internal/cloud-pc/leases/${action}`, {
+    method: "POST", headers, body: JSON.stringify(body)
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || "GROUP_LEASE_REQUEST_FAILED");
+  return result;
+}
+
+async function requireLease(env, request, sessionId, { requireWorker = true } = {}) {
+  const workerId = request.headers.get("x-cloud-pc-worker-id") || "";
+  const epochText = request.headers.get("x-cloud-pc-lease-epoch") || "";
+  const leaseEpoch = /^\d{1,16}$/.test(epochText) ? Number(epochText) : NaN;
+  const token = requireWorker ? workerToken(request) : null;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(workerId) ||
+      !Number.isSafeInteger(leaseEpoch) || leaseEpoch < 1 ||
+      requireWorker && !token) {
+    throw new Error("SESSION_LEASE_IDENTITY_REQUIRED");
+  }
+  const result = await groupCall(env, "validate", {
+    session_id: sessionId, worker_id: workerId, lease_epoch: leaseEpoch
+  }, token);
+  if (result.valid !== true || !result.lease) throw new Error("SESSION_LEASE_STALE");
+  return { workerId, leaseEpoch, lease: result.lease };
+}
+
+function accessError(error) {
+  const code = error?.message || "ACCESS_DENIED";
+  return json(code === "ACCESS_TRUST_NOT_CONFIGURED" || code === "ACCESS_JWKS_UNAVAILABLE" ? 503 : 401, { error: code });
+}
+
+async function handleLease(request, env, sessionId, action) {
+  const token = workerToken(request);
+  if (!token) return json(401, { error: "WORKER_CREDENTIAL_REQUIRED" });
+  let body;
+  try { body = await request.json(); }
+  catch { return json(400, { error: "INVALID_JSON" }); }
+  const input = { session_id: sessionId };
+  if (action === "acquire") {
+    input.request_id = body.request_id;
+    input.lease_seconds = body.lease_seconds ?? 30;
+  } else {
+    input.lease_epoch = body.lease_epoch;
+    if (action === "renew") input.lease_seconds = body.lease_seconds ?? 30;
+  }
+  try {
+    const result = await groupCall(env, action, input, token);
+    return json(200, result);
+  } catch (error) {
+    const code = error?.message || "SESSION_LEASE_FAILED";
+    return json(code === "SESSION_LEASE_CONFLICT" || code === "SESSION_LEASE_STALE" ? 409 :
+      code === "WORKER_CREDENTIAL_INVALID" || code === "WORKER_CREDENTIAL_REQUIRED" ? 401 : 503, { error: code });
+  }
+}
+
+async function handleRoute(request, env, sessionId, stub) {
+  if (request.method !== "PUT") return json(405, { error: "METHOD_NOT_ALLOWED" });
+  let body;
+  try { body = await request.json(); }
+  catch { return json(400, { error: "INVALID_JSON" }); }
+  const token = workerToken(request);
+  if (!token) return json(401, { error: "WORKER_CREDENTIAL_REQUIRED" });
+  if (body?.sessionId !== sessionId) return json(422, { error: "SESSION_ID_MISMATCH" });
+  try {
+    await groupCall(env, "validate", {
+      session_id: sessionId,
+      worker_id: body.workerId,
+      lease_epoch: body.leaseEpoch
+    }, token);
+  } catch (error) {
+    return json(409, { error: error?.message || "SESSION_LEASE_STALE" });
+  }
+  const internal = new Request("https://session.internal/_route", {
+    method: "PUT", headers: { "content-type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  return stub.fetch(internal);
+}
+
+async function uploadChunk(request, env, sessionId, checkpointId, index) {
+  if (request.method !== "PUT") return json(405, { error: "METHOD_NOT_ALLOWED" });
+  if (!safeId(checkpointId) || !Number.isSafeInteger(index) || index < 0 || index >= MAX_CHUNKS) {
+    return json(422, { error: "CHECKPOINT_CHUNK_ID_INVALID" });
+  }
+  let lease;
+  try { lease = await requireLease(env, request, sessionId); }
+  catch (error) { return json(error.message === "SESSION_LEASE_STALE" ? 409 : 401, { error: error.message }); }
+
+  const length = Number(request.headers.get("content-length") || 0);
+  if (length > MAX_CHUNK_BYTES) return json(413, { error: "CHECKPOINT_CHUNK_TOO_LARGE" });
+  const plaintext = new Uint8Array(await request.arrayBuffer());
+  if (!plaintext.byteLength || plaintext.byteLength > MAX_CHUNK_BYTES) {
+    return json(413, { error: "CHECKPOINT_CHUNK_SIZE_INVALID" });
+  }
+  const digest = createHash("sha256").update(plaintext).digest("hex");
+  if (request.headers.get("x-chunk-sha256") !== digest) {
+    return json(422, { error: "CHECKPOINT_CHUNK_DIGEST_MISMATCH" });
+  }
+
+  let key;
+  try { key = await checkpointCrypto(env); }
+  catch (error) { return json(503, { error: error.message }); }
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aad = new TextEncoder().encode(`${sessionId}:${checkpointId}:${index}`);
+  const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, key, plaintext);
+  const objectName = objectKey(sessionId, checkpointId, index);
+  const metadata = {
+    sessionId, checkpointId, index: String(index), workerId: lease.workerId,
+    leaseEpoch: String(lease.leaseEpoch), sha256: digest,
+    iv: btoa(String.fromCharCode(...iv))
+  };
+  const result = await env.CHECKPOINTS.put(objectName, ciphertext, {
+    onlyIf: { etagDoesNotMatch: "*" },
+    customMetadata: metadata,
+    httpMetadata: { contentType: "application/octet-stream", cacheControl: "private, no-store" }
+  });
+  if (result) return json(201, { stored: true, index, sha256: digest });
+  const existing = await env.CHECKPOINTS.head(objectName);
+  if (existing?.customMetadata?.sha256 === digest &&
+      existing?.customMetadata?.workerId === lease.workerId &&
+      existing?.customMetadata?.leaseEpoch === String(lease.leaseEpoch)) {
+    return json(200, { stored: true, replayed: true, index, sha256: digest });
+  }
+  return json(409, { error: "CHECKPOINT_CHUNK_CONFLICT" });
+}
+
+async function commitCheckpoint(request, env, sessionId, checkpointId, stub) {
+  if (request.method !== "POST") return json(405, { error: "METHOD_NOT_ALLOWED" });
+  if (!safeId(checkpointId)) return json(422, { error: "CHECKPOINT_ID_INVALID" });
+  let body;
+  try { body = await request.json(); }
+  catch { return json(400, { error: "INVALID_JSON" }); }
+  const token = workerToken(request);
+  if (!token) return json(401, { error: "WORKER_CREDENTIAL_REQUIRED" });
+  const workerId = request.headers.get("x-cloud-pc-worker-id") || "";
+  const leaseEpoch = Number(request.headers.get("x-cloud-pc-lease-epoch"));
+  if (body?.workerId !== workerId || body?.leaseEpoch !== leaseEpoch ||
+      !Number.isSafeInteger(body?.chunkCount) || body.chunkCount < 1 || body.chunkCount > MAX_CHUNKS ||
+      !/^[a-f0-9]{64}$/.test(body?.archiveSha256 || "")) {
+    return json(422, { error: "CHECKPOINT_MANIFEST_INVALID" });
+  }
+  try { await requireLease(env, request, sessionId); }
+  catch (error) { return json(error.message === "SESSION_LEASE_STALE" ? 409 : 401, { error: error.message }); }
+
+  for (let start = 0; start < body.chunkCount; start += 16) {
+    const end = Math.min(start + 16, body.chunkCount);
+    const objects = await Promise.all(Array.from({ length: end - start }, (_, offset) =>
+      env.CHECKPOINTS.head(objectKey(sessionId, checkpointId, start + offset))
+    ));
+    for (let offset = 0; offset < objects.length; offset += 1) {
+      const metadata = objects[offset]?.customMetadata;
+      if (!metadata || metadata.sessionId !== sessionId ||
+          metadata.checkpointId !== checkpointId ||
+          metadata.workerId !== workerId || metadata.leaseEpoch !== String(leaseEpoch) ||
+          metadata.index !== String(start + offset)) {
+        return json(409, { error: "CHECKPOINT_CHUNK_MISSING_OR_STALE", index: start + offset });
+      }
+    }
+  }
+
+  const manifest = {
+    schemaVersion: 1, sessionId, checkpointId, workerId, leaseEpoch,
+    archiveSha256: body.archiveSha256, chunkCount: body.chunkCount,
+    chunkSize: MAX_CHUNK_BYTES, encryption: "AES-256-GCM",
+    createdAt: new Date().toISOString()
+  };
+  const response = await stub.fetch(new Request(
+    `https://session.internal/_checkpoint/commit?session=${encodeURIComponent(sessionId)}`,
+    { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(manifest) }
+  ));
+  return response;
+}
+
+async function checkpointManifest(request, env, sessionId, checkpointId, stub) {
+  if (request.method !== "GET" || !safeId(checkpointId)) return json(405, { error: "METHOD_NOT_ALLOWED" });
+  try { await requireLease(env, request, sessionId); }
+  catch (error) { return json(error.message === "SESSION_LEASE_STALE" ? 409 : 401, { error: error.message }); }
+  return stub.fetch(new Request(`https://session.internal/_checkpoint/${checkpointId}?session=${encodeURIComponent(sessionId)}`));
+}
+
+async function downloadChunk(request, env, sessionId, checkpointId, index) {
+  if (request.method !== "GET" || !safeId(checkpointId) || !Number.isSafeInteger(index) || index < 0 || index >= MAX_CHUNKS) {
+    return json(405, { error: "METHOD_NOT_ALLOWED" });
+  }
+  try { await requireLease(env, request, sessionId); }
+  catch (error) { return json(error.message === "SESSION_LEASE_STALE" ? 409 : 401, { error: error.message }); }
+  const object = await env.CHECKPOINTS.get(objectKey(sessionId, checkpointId, index));
+  if (!object) return json(404, { error: "CHECKPOINT_CHUNK_NOT_FOUND" });
+  const metadata = object.customMetadata || {};
+  if (metadata.sessionId !== sessionId || metadata.checkpointId !== checkpointId ||
+      metadata.index !== String(index) || !/^[a-f0-9]{64}$/.test(metadata.sha256 || "")) {
+    return json(409, { error: "CHECKPOINT_CHUNK_METADATA_INVALID" });
+  }
+  let key;
+  try { key = await checkpointCrypto(env); }
+  catch (error) { return json(503, { error: error.message }); }
+  const ciphertext = await object.arrayBuffer();
+  const iv = Uint8Array.from(atob(metadata.iv || ""), c => c.charCodeAt(0));
+  if (iv.byteLength !== 12) return json(409, { error: "CHECKPOINT_CHUNK_METADATA_INVALID" });
+  const aad = new TextEncoder().encode(`${sessionId}:${checkpointId}:${index}`);
+  let plaintext;
+  try {
+    plaintext = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, key, ciphertext));
+  } catch {
+    return json(409, { error: "CHECKPOINT_CHUNK_AUTHENTICATION_FAILED" });
+  }
+  const digest = createHash("sha256").update(plaintext).digest("hex");
+  if (digest !== metadata.sha256) return json(409, { error: "CHECKPOINT_CHUNK_DIGEST_MISMATCH" });
+  return new Response(plaintext, {
+    status: 200,
+    headers: {
+      "content-type": "application/octet-stream",
+      "content-length": String(plaintext.byteLength),
+      "x-chunk-sha256": digest,
+      "cache-control": "private, no-store"
+    }
+  });
+}
+
+export class SessionRouterObject extends SessionRouter {}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname === "/health") {
+      return json(200, {
+        status: "ok",
+        service: "cloud-pc-session-gateway",
+        checkpointStorage: Boolean(env.CHECKPOINTS),
+        groupLeaseAuthority: Boolean(env.GROUP && env.GROUP_INTERNAL_TOKEN),
+        accessConfigured: Boolean(env.ACCESS_TEAM_DOMAIN && env.ACCESS_AUD),
+        routeConfigured: Boolean(env.SESSION_ROUTER)
+      });
+    }
+
+    const match = url.pathname.match(SESSION_PATH);
+    if (!match) return json(404, { error: "NOT_FOUND" });
+    const sessionId = match[1];
+    try { await requireCloudflareAccess(request, env); }
+    catch (error) { return accessError(error); }
+
+    const suffix = match[2] || "/";
+    const stub = env.SESSION_ROUTER.get(env.SESSION_ROUTER.idFromName(sessionId));
+
+    const leaseMatch = suffix.match(/^\/lease\/(acquire|renew|release)$/);
+    if (leaseMatch) return handleLease(request, env, sessionId, leaseMatch[1]);
+
+    if (suffix === "/route") return handleRoute(request, env, sessionId, stub);
+    if (suffix === "/status" && request.method === "GET") {
+      return stub.fetch(new Request("https://session.internal/_route"));
+    }
+
+    const uploadMatch = suffix.match(/^\/checkpoints\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/chunks\/(\d{1,3})$/);
+    if (uploadMatch && request.method === "PUT") {
+      return uploadChunk(request, env, sessionId, uploadMatch[1], Number(uploadMatch[2]));
+    }
+    const commitMatch = suffix.match(/^\/checkpoints\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/commit$/);
+    if (commitMatch && request.method === "POST") {
+      return commitCheckpoint(request, env, sessionId, commitMatch[1], stub);
+    }
+    const manifestMatch = suffix.match(/^\/checkpoints\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/manifest$/);
+    if (manifestMatch && request.method === "GET") {
+      return checkpointManifest(request, env, sessionId, manifestMatch[1], stub);
+    }
+    const downloadMatch = suffix.match(/^\/checkpoints\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/chunks\/(\d{1,3})$/);
+    if (downloadMatch && request.method === "GET") {
+      return downloadChunk(request, env, sessionId, downloadMatch[1], Number(downloadMatch[2]));
+    }
+
+    if (suffix === "/proxy" || suffix.startsWith("/proxy/")) {
+      const rewritten = new Request("https://session.internal" + suffix, request);
+      return stub.fetch(rewritten);
+    }
+    return json(404, { error: "NOT_FOUND" });
+  }
+};
