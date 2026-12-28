@@ -1,8 +1,8 @@
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const WORKER_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const MAX_CHUNK_BYTES = 7 * 1024 * 1024;
-const MAX_CHUNKS = 128;
-const MAX_SESSION_BYTES = 896 * 1024 * 1024;
+const MAX_CHUNKS = 64;
+const MAX_SESSION_BYTES = 448 * 1024 * 1024;
 
 function chunkKey(checkpointId, index) { return `snapshot:${checkpointId}:chunk:${String(index).padStart(3, "0")}`; }
 
@@ -104,11 +104,26 @@ export class SessionRouter {
           old.workerId === workerId && old.leaseEpoch === leaseEpoch && old.bytes === bytes
           ? "replayed" : "conflict";
       }
+      metadata.createdAt = Date.now();
+      const latest = await txn.get("latest-checkpoint");
+      const all = await txn.list({ prefix: "snapshot:" });
+      let storedBytes = 0;
+      for (const [storedKey, value] of all) {
+        const oldMeta = value.metadata || {};
+        if (Date.now() - Number(oldMeta.createdAt || 0) > 24 * 60 * 60 * 1000 &&
+            oldMeta.checkpointId !== latest?.checkpointId) {
+          await txn.delete(storedKey);
+          continue;
+        }
+        storedBytes += Number(oldMeta.bytes || 0) + 16;
+      }
+      if (storedBytes + ciphertext.byteLength > MAX_SESSION_BYTES * 2) return "storage-quota";
       await txn.put(key, { ciphertext, metadata });
       return "stored";
     });
     if (result === "committed") return json(409, { error: "CHECKPOINT_ALREADY_COMMITTED" });
     if (result === "conflict") return json(409, { error: "CHECKPOINT_CHUNK_CONFLICT" });
+    if (result === "storage-quota") return json(507, { error: "CHECKPOINT_SESSION_STORAGE_LIMIT" });
     return json(result === "stored" ? 201 : 200, { stored: true, replayed: result === "replayed", index, sha256 });
   }
 
