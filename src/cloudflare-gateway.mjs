@@ -273,7 +273,8 @@ async function downloadChunk(request, env, sessionId, checkpointId, index) {
   if (!object) return json(404, { error: "CHECKPOINT_CHUNK_NOT_FOUND" });
   const metadata = object.customMetadata || {};
   if (metadata.sessionId !== sessionId || metadata.checkpointId !== checkpointId ||
-      metadata.index !== String(index) || !/^[a-f0-9]{64}$/.test(metadata.sha256 || "")) {
+      metadata.index !== String(index) || !/^[a-f0-9]{64}$/.test(metadata.sha256 || "") ||
+      typeof metadata.keyId !== "string" || !/^[A-Za-z0-9._-]{1,64}$/.test(metadata.keyId)) {
     return json(409, { error: "CHECKPOINT_CHUNK_METADATA_INVALID" });
   }
   let cryptoInfo;
