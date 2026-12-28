@@ -37,7 +37,7 @@ export class CheckpointQuotaObject {
 
   async reserve(body) {
     if (!SESSION_ID.test(body?.sessionId || "") || !CHUNK_ID.test(body?.checkpointId || "") ||
-        !Number.isSafeInteger(body?.index) || body.index < 0 || body.index >= 128 ||
+        !Number.isSafeInteger(body?.index) || body.index < 0 || body.index >= 64 ||
         !Number.isSafeInteger(body?.bytes) || body.bytes < 1 || body.bytes > MAX_CHUNK_BYTES) {
       return json(422, { error: "CHECKPOINT_RESERVATION_INVALID" });
     }
