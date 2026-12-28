@@ -70,3 +70,17 @@ No paid always-on service may be introduced without approval. The stable gateway
 ## Current status
 
 This document is an architecture/contract baseline. It does **not** assert that a stable gateway, persistent Windows worker, checkpoint engine, GROUP enrollment integration or seamless live process migration has been implemented. Existing Windows-PC hosted workflow remains a disposable VNC worker with an ephemeral URL. No production secret, Cloudflare resource, D1 schema, billing setting or deployment is changed by this document.
+
+
+## P1 prototype implementation (2026-12-28)
+
+A first local Gateway prototype is available in [Draft PR #1](https://github.com/SYMBIOTYC/CLOUD-PC/pull/1), branch `p1/stable-session-gateway`:
+
+- `src/gateway.mjs`: stable HTTP listener, HTTP proxy, WebSocket proxy, authenticated `PUT /admin/backend`, compare-and-swap generation, and replacement `GET /health` readiness probe.
+- `src/server.mjs`: environment-configured process entrypoint (`HOST`, `PORT`, `INITIAL_BACKEND`, `GATEWAY_ADMIN_TOKEN`).
+- `test/gateway.test.mjs`: health, backend routing, stable listener, auth, stale generation, unhealthy replacement rejection, and WebSocket backend affinity tests.
+- `.github/workflows/session-gateway-tests.yml`: Node 22 CI.
+
+**Verification status:** CI runs were created for the branch and were still queued/in progress at the last observation. Do not mark P1 tested or merge until a run for the latest branch head completes successfully. The implementation is not deployed and does not provide a public stable endpoint yet.
+
+**Cutover semantics:** existing WebSocket connections stay pinned to their original backend and are allowed to drain; new connections use the new backend after a successful health probe and generation-checked promotion. This preserves the client-to-gateway socket only if the gateway process itself remains alive. It does not transfer an existing noVNC/RFB protocol session to a different Windows machine or migrate process memory.
