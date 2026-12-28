@@ -54,7 +54,33 @@ async function groupCall(env, action, body, token = null) {
   });
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || "GROUP_LEASE_REQUEST_FAILED");
+  if (action === "validate" && result.valid !== true) throw new Error("SESSION_LEASE_STALE");
   return result;
+}
+
+async function readBodyLimited(request, maxBytes) {
+  const reader = request.body?.getReader();
+  if (!reader) return new Uint8Array();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error("CHECKPOINT_CHUNK_TOO_LARGE");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const output = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { output.set(chunk, offset); offset += chunk.byteLength; }
+  return output;
 }
 
 async function requireLease(env, request, sessionId, { requireWorker = true } = {}) {
@@ -138,7 +164,9 @@ async function uploadChunk(request, env, sessionId, checkpointId, index) {
 
   const length = Number(request.headers.get("content-length") || 0);
   if (length > MAX_CHUNK_BYTES) return json(413, { error: "CHECKPOINT_CHUNK_TOO_LARGE" });
-  const plaintext = new Uint8Array(await request.arrayBuffer());
+  let plaintext;
+  try { plaintext = await readBodyLimited(request, MAX_CHUNK_BYTES); }
+  catch (error) { return json(413, { error: error.message }); }
   if (!plaintext.byteLength || plaintext.byteLength > MAX_CHUNK_BYTES) {
     return json(413, { error: "CHECKPOINT_CHUNK_SIZE_INVALID" });
   }
@@ -286,7 +314,7 @@ export default {
     const match = url.pathname.match(SESSION_PATH);
     if (!match) return json(404, { error: "NOT_FOUND" });
     const sessionId = match[1];
-    try { await requireCloudflareAccess(request, env); }
+    try { await requireCloudflareAccess(request, env, { fetchImpl: env.FETCH_ACCESS || fetch }); }
     catch (error) { return accessError(error); }
 
     const suffix = match[2] || "/";
