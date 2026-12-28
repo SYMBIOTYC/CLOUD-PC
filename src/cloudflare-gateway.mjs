@@ -176,8 +176,7 @@ async function uploadChunk(request, env, sessionId, checkpointId, index, stub) {
   let plaintext;
   try { plaintext = await readBodyLimited(request, MAX_CHUNK_BYTES); }
   catch (error) { return json(413, { error: error.message }); }
-  if (!plaintext.byteLength || plaintext.byteLength > MAX_CHUNK_BYTES ||
-      index < MAX_CHUNKS - 1 && plaintext.byteLength !== MAX_CHUNK_BYTES) {
+  if (!plaintext.byteLength || plaintext.byteLength > MAX_CHUNK_BYTES) {
     return json(413, { error: "CHECKPOINT_CHUNK_SIZE_INVALID" });
   }
   const digest = createHash("sha256").update(plaintext).digest("hex");
