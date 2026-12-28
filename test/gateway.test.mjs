@@ -70,7 +70,7 @@ test("backend switch rejects unauthenticated and stale-generation requests", asy
   const ap = await listen(a), bp = await listen(b);
   const gateway = createGateway({ token: "test-secret", initialBackend: `http://127.0.0.1:${ap}` });
   const port = await listen(gateway.server);
-  t.after(() => { gateway.server.close(); a.close(); b.close(); });
+  t.after(async () => { await Promise.all([close(gateway.server), close(a), close(b)]); });
   const denied = await fetch(`http://127.0.0.1:${port}/admin/backend`, {
     method: "PUT", headers: { "content-type": "application/json" },
     body: JSON.stringify({ backend: `http://127.0.0.1:${bp}`, expectedGeneration: 1 })
@@ -89,7 +89,7 @@ test("existing websocket remains pinned to old backend while new websocket uses 
   const ap = await listen(a), bp = await listen(b);
   const gateway = createGateway({ token: "test-secret", initialBackend: `http://127.0.0.1:${ap}` });
   const port = await listen(gateway.server);
-  t.after(() => { gateway.server.close(); a.close(); b.close(); });
+  t.after(async () => { await Promise.all([close(gateway.server), close(a), close(b)]); });
   async function connectWs() {
     const socket = net.connect(port, "127.0.0.1");
     await once(socket, "connect");
