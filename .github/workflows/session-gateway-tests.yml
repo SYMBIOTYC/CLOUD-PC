@@ -20,4 +20,4 @@ jobs:
         with:
           node-version: 22
       - name: Run gateway tests
-        run: node --test
+        run: node --test --test-force-exit
