@@ -18,6 +18,25 @@ function safeEqual(a, b) {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
+function probeBackend(value) {
+  return new Promise(resolve => {
+    const url = new URL(value);
+    const transport = url.protocol === "https:" ? https : http;
+    const request = transport.get({
+      protocol: url.protocol,
+      hostname: url.hostname,
+      port: url.port || (url.protocol === "https:" ? 443 : 80),
+      path: "/health",
+      headers: { host: url.host }
+    }, response => {
+      response.resume();
+      resolve(response.statusCode >= 200 && response.statusCode < 300);
+    });
+    request.setTimeout(2000, () => request.destroy(new Error("PROBE_TIMEOUT")));
+    request.on("error", () => resolve(false));
+  });
+}
+
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
@@ -89,6 +108,13 @@ export function createGateway({ token, initialBackend }) {
           || !Number.isSafeInteger(body.expectedGeneration)) {
         return sendJson(res, 400, { error: "INVALID_REQUEST" });
       }
+      if (body.expectedGeneration !== active.generation) {
+        return sendJson(res, 409, { error: "GENERATION_CONFLICT", generation: active.generation });
+      }
+      if (!(await probeBackend(body.backend))) {
+        return sendJson(res, 503, { error: "BACKEND_NOT_READY" });
+      }
+      // Re-check after the asynchronous readiness probe to prevent concurrent stale promotions.
       if (body.expectedGeneration !== active.generation) {
         return sendJson(res, 409, { error: "GENERATION_CONFLICT", generation: active.generation });
       }
