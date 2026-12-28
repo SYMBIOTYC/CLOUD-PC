@@ -177,6 +177,7 @@ function Invoke-CloudPcSnapshot {
     $temporary = Join-Path $env:TEMP ("cloudpc-snapshot-" + [guid]::NewGuid().ToString("N"))
     [System.IO.Directory]::CreateDirectory($temporary) | Out-Null
     $archivePath = Join-Path $temporary "workspace.zip"
+    $snapshotCompleted = $false
     try {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [System.IO.Compression.ZipFile]::CreateFromDirectory($resolvedWorkspace, $archivePath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
@@ -202,7 +203,14 @@ function Invoke-CloudPcSnapshot {
 
         $release = @{ lease_epoch = $LeaseEpoch } | ConvertTo-Json -Compress
         Invoke-RestMethod -Uri (Get-Endpoint "/lease/release") -Method Post -Headers $headers -ContentType "application/json" -Body $release | Out-Null
+        $snapshotCompleted = $true
         return $result
+    }
+    catch {
+        if (-not $snapshotCompleted -and $RestartCommandsPath) {
+            try { Invoke-LocalRestartCommands } catch { Write-Warning "Snapshot failed and local process restart also failed." }
+        }
+        throw
     }
     finally {
         if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Recurse -Force }
@@ -274,9 +282,9 @@ function Invoke-CloudPcRestore {
             backendUrl = $BackendUrl
             expectedGeneration = [int]$status.generation
         } | ConvertTo-Json -Compress
+        Invoke-LocalRestartCommands
         Invoke-RestMethod -Uri (Get-Endpoint "/route") -Method Put -Headers $headers -ContentType "application/json" -Body $route | Out-Null
 
-        Invoke-LocalRestartCommands
         if ($hadWorkspace -and (Test-Path -LiteralPath $backup)) { Remove-Item -LiteralPath $backup -Recurse -Force }
         return [pscustomobject]@{
             restored = $true
@@ -289,6 +297,7 @@ function Invoke-CloudPcRestore {
     }
     catch {
         if ($workspaceSwapped -and (Test-Path -LiteralPath $target)) {
+            try { Invoke-WorkerQuiesce } catch { }
             $failedWorkspace = "$target.cloudpc-failed-$([guid]::NewGuid().ToString('N'))"
             Move-Item -LiteralPath $target -Destination $failedWorkspace
             Remove-Item -LiteralPath $failedWorkspace -Recurse -Force -ErrorAction SilentlyContinue
