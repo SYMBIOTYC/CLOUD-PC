@@ -86,3 +86,23 @@ test("rejects stale generation and unsafe workspace paths", async () => {
     ...base, files: [{ path: "../secret", data: "x" }], storage
   }), /WORKSPACE_PATH_INVALID/);
 });
+
+test("restore rejects a checkpoint from a stale generation", async () => {
+  const storage = memoryStore();
+  const manifest = await createCheckpoint({
+    ...base, files: [{ path: "a.txt", data: "old" }], storage
+  });
+  await assert.rejects(
+    restoreCheckpoint({ manifest, storage, encryptionKey: key, sessionId: base.sessionId, expectedGeneration: 5 }),
+    /CHECKPOINT_GENERATION_MISMATCH/
+  );
+});
+
+test("old worker generation is fenced after lease promotion", async () => {
+  const { assertWritableGeneration } = await import("../src/checkpoint.mjs");
+  assert.equal(assertWritableGeneration({ workerGeneration: 5, leaseGeneration: 5 }), true);
+  assert.throws(
+    () => assertWritableGeneration({ workerGeneration: 4, leaseGeneration: 5 }),
+    /STALE_GENERATION/
+  );
+});
