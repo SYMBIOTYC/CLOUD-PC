@@ -225,3 +225,20 @@ test("checkpoint manifest can be read after Durable Object hibernation", async (
   assert.equal(restored.totalBytes, 5);
   assert.ok(restored.committedAt);
 });
+
+test("checkpoint chunks persist encrypted bytes separately from small metadata", async () => {
+  const store = storage();
+  const router = new SessionRouter({ storage: store }, env());
+  const uploaded = await addCheckpointChunk(router, "checkpoint-read", 0);
+  assert.equal(uploaded.status, 201);
+  const keys = [...store.values.keys()];
+  assert.ok(keys.some(key => key.startsWith("snapshot:checkpoint-read:chunk:")));
+  assert.ok(keys.some(key => key.startsWith("snapshot-meta:checkpoint-read:chunk:")));
+  const response = await router.fetch(new Request(
+    "https://do.internal/_checkpoint/checkpoint-read/chunks/0?session=session-a"
+  ));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("x-chunk-key-id"), "key-1");
+  assert.equal(response.headers.get("x-chunk-bytes"), "5");
+  assert.equal((await response.arrayBuffer()).byteLength, 21);
+});
