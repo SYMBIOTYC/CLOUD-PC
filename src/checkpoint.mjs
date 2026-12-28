@@ -47,7 +47,7 @@ function validateInput({ sessionId, generation, idempotencyKey, encryptionKey, f
 }
 
 function sign(payload, key) {
-  return createHmac("sha256", key).update(JSON.stringify(payload)).digest("hex");
+  return createHmac("sha256", key).update("CLOUD-PC-CHECKPOINT-MANIFEST-V1\\0").update(JSON.stringify(payload)).digest("hex");
 }
 
 function verifyManifest(manifest, key) {
@@ -75,7 +75,7 @@ export async function createCheckpoint(input) {
   if (existing) {
     const manifest = JSON.parse(existing.toString("utf8"));
     const payload = verifyManifest(manifest, encryptionKey);
-    if (payload.sessionId !== sessionId || payload.generation !== generation) {
+    if (payload.sessionId !== sessionId || payload.generation !== generation || payload.idempotencyKey !== idempotencyKey) {
       throw new Error("IDEMPOTENCY_CONFLICT");
     }
     return manifest;
@@ -121,7 +121,7 @@ export async function createCheckpoint(input) {
       if (!winnerBytes) throw new Error("CHECKPOINT_COMMIT_CONFLICT");
       const winner = JSON.parse(winnerBytes.toString("utf8"));
       const winnerPayload = verifyManifest(winner, encryptionKey);
-      if (winnerPayload.sessionId !== sessionId || winnerPayload.generation !== generation) {
+      if (winnerPayload.sessionId !== sessionId || winnerPayload.generation !== generation || winnerPayload.idempotencyKey !== idempotencyKey) {
         throw new Error("IDEMPOTENCY_CONFLICT");
       }
       return winner;
