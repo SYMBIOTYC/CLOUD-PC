@@ -106,7 +106,7 @@ export class SessionRouter {
     if (url.pathname === "/_route" && request.method === "PUT") return this.updateRoute(request);
     if (url.pathname === "/_route" && request.method === "GET") {
       const route = await this.state.storage.get("route");
-      return json(200, { active: Boolean(route), generation: route?.generation ?? 0 });
+      return json(200, { active: Boolean(route), generation: route?.generation ?? 0, route: route || null });
     }
 
     const route = await this.state.storage.get("route");
