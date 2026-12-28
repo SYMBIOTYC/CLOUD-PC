@@ -6,7 +6,7 @@ Cross-repository controller for the temporary Windows desktop in [SYMBIOTYC/Wind
 
 See [Session Continuity Architecture](docs/session-continuity-architecture.md). The target design keeps one stable Session Gateway endpoint while Windows workers rotate through checkpoint → prepare → restore → validate → lease fence → route cutover → retire. It explicitly distinguishes application-level recovery from unsupported arbitrary RAM/process migration.
 
-**Status:** architecture defined; persistent gateway, durable checkpoint engine, GROUP-backed enrollment, Windows adapter and transparent cutover are not yet implemented or live-verified. No paid always-on infrastructure is provisioned.
+**Status:** P1 Gateway prototype and P2 encrypted workspace-checkpoint contract are implemented on the current integration branch. CI and production integration remain unverified. No persistent storage provider, GROUP lease adapter, Windows quiesce/restore adapter or production Gateway is configured; no paid always-on infrastructure is provisioned.
 
 ## Current handoff path
 
@@ -33,3 +33,4 @@ For actual transparent failover, the planned design uses a persistent Session Ga
 - Dispatch token is read only from Actions secrets.
 - Do not upload VNC passwords, tokens, cookies, or private session data as artifacts.
 - Worker URLs are ephemeral and should be treated as sensitive.
+\n\n## P2 durable checkpoint prototype\n\nSee [P2 Durable Checkpoint Contract](docs/p2-durable-checkpoint.md). The implementation encrypts workspace files with AES-256-GCM, authenticates manifests, commits manifests atomically, validates hashes on restore, handles interrupted uploads/idempotency, and rejects stale worker generations. The included storage adapter contract is provider-neutral; tests use in-memory storage only. This does not snapshot Windows RAM or migrate live processes/VNC sockets.\n
