@@ -1,0 +1,50 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cloud-pc-session-gateway",
+  "main": "src/cloudflare-gateway.mjs",
+  "compatibility_date": "2026-12-28",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "invocation_logs": true,
+      "persist": true
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1,
+      "persist": true
+    }
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SESSION_ROUTER",
+        "class_name": "SessionRouterObject"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["SessionRouterObject"]
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "CHECKPOINTS",
+      "bucket_name": "symbiotyc-cloud-pc-checkpoints-eu",
+      "jurisdiction": "eu"
+    }
+  ],
+  "services": [
+    {
+      "binding": "GROUP",
+      "service": "symbiotyc-group-control-plane"
+    }
+  ]
+}
