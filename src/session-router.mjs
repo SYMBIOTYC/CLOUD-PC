@@ -101,6 +101,12 @@ export class SessionRouter {
       if (await txn.get("checkpoint:" + checkpointId)) return "committed";
       const existing = await txn.get(metadataKey);
       if (existing) {
+        const existingData = await txn.get(key);
+        if (!existingData) {
+          await txn.put(key, ciphertext);
+          await txn.put(metadataKey, metadata);
+          return "stored";
+        }
         return existing.sessionId === sessionId && existing.sha256 === sha256 &&
           existing.workerId === workerId && existing.leaseEpoch === leaseEpoch && existing.bytes === bytes
           ? "replayed" : "conflict";
