@@ -192,3 +192,54 @@ test("Gateway refuses proxy route promotion if GROUP rejects the Worker lease", 
   ), env);
   assert.equal(response.status, 409);
 });
+
+test("edge Gateway resolves the durable route, fences it through GROUP, and proxies HTTP", async () => {
+  const access = await makeAccess();
+  const r2 = makeR2();
+  let forwarded;
+  const route = {
+    sessionId: "session-a", workerId: "worker-a", leaseEpoch: 4,
+    backendUrl: "https://runner.workers.dev", generation: 9,
+    leaseExpiresAt: new Date(Date.now() + 60_000).toISOString()
+  };
+  const stub = {
+    async fetch(request) {
+      assert.equal(new URL(request.url).pathname, "/_route");
+      return Response.json({ active: true, generation: 9, route });
+    }
+  };
+  const env = environment(access, r2, stub);
+  env.FETCH_BACKEND = async request => {
+    forwarded = request;
+    return new Response("desktop", { status: 200 });
+  };
+  const response = await gateway.fetch(new Request(
+    "https://gateway.example/v1/sessions/session-a/proxy/desktop?scale=2",
+    { headers: { "cf-access-jwt-assertion": access.jwt, "x-test": "kept" } }
+  ), env);
+  assert.equal(await response.text(), "desktop");
+  assert.equal(forwarded.url, "https://runner.workers.dev/desktop?scale=2");
+  assert.equal(forwarded.headers.get("x-cloud-pc-session"), "session-a");
+  assert.equal(forwarded.headers.get("x-cloud-pc-generation"), "9");
+  assert.equal(forwarded.headers.get("cf-access-jwt-assertion"), null);
+});
+
+test("edge Gateway refuses to proxy when GROUP says the route lease is stale", async () => {
+  const access = await makeAccess();
+  const route = {
+    sessionId: "session-a", workerId: "worker-a", leaseEpoch: 4,
+    backendUrl: "https://runner.workers.dev", generation: 9
+  };
+  const env = environment(access, makeR2(), {
+    async fetch() { return Response.json({ active: true, generation: 9, route }); }
+  });
+  let backendCalled = false;
+  env.FETCH_BACKEND = async () => { backendCalled = true; return new Response("should-not-run"); };
+  env.GROUP.fetch = async () => Response.json({ valid: false, lease: null });
+  const response = await gateway.fetch(new Request(
+    "https://gateway.example/v1/sessions/session-a/proxy/",
+    { headers: { "cf-access-jwt-assertion": access.jwt } }
+  ), env);
+  assert.equal(response.status, 409);
+  assert.equal(backendCalled, false);
+});
