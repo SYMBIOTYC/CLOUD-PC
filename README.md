@@ -39,6 +39,6 @@ For actual transparent failover, the planned design uses a persistent Session Ga
 
 The implementation branch `p3/production-session-runtime` adds a Cloudflare Worker edge Gateway, Durable Object session router, encrypted chunked Durable Object checkpoint storage, GROUP Service Binding, and a PowerShell 7 Windows workspace snapshot/restore adapter. See [Production Session Runtime](docs/production-session-runtime.md).
 
-**Deployment is blocked, not claimed complete:** R2 is not enabled in the inspected Cloudflare account context; two connected Cloudflare accounts are both labeled Primary; Access app and secrets are not configured; GROUP production D1 still has only migrations 0001–0003 and its Worker Registry rollout is HOLD; Worker JWT refresh/rotation is not implemented. No Cloudflare resources, production secrets, D1 migrations, routes or deployments were changed.
+**Deployment is blocked, not claimed complete:** the correct Cloudflare account (hosting GROUP and RemoteView) is identified, and the Gateway is configured for free-tier SQLite Durable Objects without R2. Cloudflare Access app/secrets are not configured; GROUP production D1 still has only migrations 0001–0003 and its Worker Registry rollout is HOLD; Worker JWT refresh/rotation is not implemented. No Cloudflare resources, production secrets, D1 migrations, routes or deployments were changed.
 
 The adapter migrates workspace files and restarts configured processes. It does not migrate Windows RAM, kernel state, open process handles, or established VNC/WebSocket sessions.
