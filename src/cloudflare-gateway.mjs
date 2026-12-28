@@ -5,8 +5,8 @@ import { SessionRouter } from "./session-router.mjs";
 const SESSION_PATH = /^\/v1\/sessions\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})(\/.*)?$/;
 const CHECKPOINT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const MAX_CHUNK_BYTES = 7 * 1024 * 1024;
-const MAX_CHUNKS = 128;
-const MAX_SESSION_BYTES = 896 * 1024 * 1024;
+const MAX_CHUNKS = 64;
+const MAX_SESSION_BYTES = 448 * 1024 * 1024;
 
 function json(status, body) {
   return Response.json(body, { status, headers: { "cache-control": "no-store" } });
