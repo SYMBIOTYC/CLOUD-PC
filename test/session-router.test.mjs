@@ -56,7 +56,10 @@ test("route promotion stores authoritative GROUP lease expiry and increments gen
     active: true, generation: 1, workerId: "worker-a", leaseEpoch: 4
   });
   const status = await router.fetch(new Request("https://do.internal/_route"));
-  assert.deepEqual(await status.json(), { active: true, generation: 1 });
+  const statusBody = await status.json();
+  assert.equal(statusBody.active, true);
+  assert.equal(statusBody.generation, 1);
+  assert.equal(statusBody.route.workerId, "worker-a");
 });
 
 test("route promotion rejects stale GROUP lease and leaves route unchanged", async () => {
