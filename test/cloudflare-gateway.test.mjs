@@ -8,7 +8,9 @@ function b64(value) {
   return btoa(String.fromCharCode(...bytes)).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
 }
 
+let accessFixture;
 async function makeAccess() {
+  if (!accessFixture) {
   const pair = await webcrypto.subtle.generateKey({
     name: "RSASSA-PKCS1-v1_5", modulusLength: 2048,
     publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256"
@@ -16,6 +18,9 @@ async function makeAccess() {
   const jwk = await webcrypto.subtle.exportKey("jwk", pair.publicKey);
   jwk.kid = "gateway-test-key";
   jwk.use = "sig";
+  accessFixture = { pair, jwk };
+  }
+  const { pair, jwk } = accessFixture;
   const now = Math.floor(Date.now() / 1000);
   const header = b64(JSON.stringify({ alg: "RS256", typ: "JWT", kid: jwk.kid }));
   const payload = b64(JSON.stringify({
