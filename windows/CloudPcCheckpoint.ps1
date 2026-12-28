@@ -25,6 +25,8 @@ param(
     [string] $BackendUrl,
     [string] $RestartCommandsPath,
     [string[]] $QuiesceProcessNames = @(),
+    [ValidateRange(1, 300)]
+    [int] $QuiesceTimeoutSeconds = 30,
     [ValidateRange(15, 120)]
     [int] $LeaseSeconds = 30
 )
@@ -139,8 +141,8 @@ function Invoke-WorkerQuiesce {
         foreach ($process in $processes) {
             if ($process.MainWindowHandle -ne 0) { [void]$process.CloseMainWindow() }
         }
-        Start-Sleep -Seconds 2
         foreach ($process in $processes) {
+            try { [void]$process.WaitForExit($QuiesceTimeoutSeconds * 1000) } catch { }
             $stillRunning = Get-Process -Id $process.Id -ErrorAction SilentlyContinue
             if ($stillRunning) { Stop-Process -Id $process.Id -Force }
         }
@@ -214,6 +216,10 @@ function Invoke-CloudPcRestore {
     [System.IO.Directory]::CreateDirectory($temporary) | Out-Null
     $headers = Get-CloudPcHeaders
     $leaseAcquired = $false
+    $target = [System.IO.Path]::GetFullPath($WorkspacePath)
+    $backup = $null
+    $hadWorkspace = $false
+    $workspaceSwapped = $false
     try {
         $acquire = @{ request_id = [guid]::NewGuid().ToString("N"); lease_seconds = $LeaseSeconds } | ConvertTo-Json -Compress
         $leaseResponse = Invoke-RestMethod -Uri (Get-Endpoint "/lease/acquire") -Method Post -Headers $headers -ContentType "application/json" -Body $acquire
@@ -253,17 +259,11 @@ function Invoke-CloudPcRestore {
 
         $staging = Join-Path $parent (".cloudpc-restore-" + [guid]::NewGuid().ToString("N"))
         Expand-SafeArchive -ArchivePath $archivePath -DestinationPath $staging
-        $target = [System.IO.Path]::GetFullPath($WorkspacePath)
         $backup = "$target.cloudpc-backup-$([guid]::NewGuid().ToString('N'))"
         $hadWorkspace = Test-Path -LiteralPath $target
         if ($hadWorkspace) { Move-Item -LiteralPath $target -Destination $backup }
-        try {
-            Move-Item -LiteralPath $staging -Destination $target
-        }
-        catch {
-            if ($hadWorkspace -and (Test-Path -LiteralPath $backup)) { Move-Item -LiteralPath $backup -Destination $target }
-            throw
-        }
+        Move-Item -LiteralPath $staging -Destination $target
+        $workspaceSwapped = $true
 
         $status = Invoke-RestMethod -Uri (Get-Endpoint "/status") -Method Get -Headers $headers
         $route = @{
@@ -287,6 +287,14 @@ function Invoke-CloudPcRestore {
         }
     }
     catch {
+        if ($workspaceSwapped -and (Test-Path -LiteralPath $target)) {
+            $failedWorkspace = "$target.cloudpc-failed-$([guid]::NewGuid().ToString('N'))"
+            Move-Item -LiteralPath $target -Destination $failedWorkspace
+            if ($hadWorkspace -and $backup -and (Test-Path -LiteralPath $backup)) {
+                Move-Item -LiteralPath $backup -Destination $target
+            }
+            Remove-Item -LiteralPath $failedWorkspace -Recurse -Force -ErrorAction SilentlyContinue
+        }
         if ($leaseAcquired) {
             try {
                 $release = @{ lease_epoch = $currentLeaseEpoch } | ConvertTo-Json -Compress
