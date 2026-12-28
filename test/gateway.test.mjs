@@ -110,3 +110,19 @@ test("existing websocket remains pinned to old backend while new websocket uses 
   assert.equal(fresh.socket.destroyed, false);
   old.socket.destroy(); fresh.socket.destroy();
 });
+
+test("unhealthy replacement is rejected without changing the active backend", async t => {
+  const a = backend("A");
+  const ap = await listen(a);
+  const unhealthy = http.createServer((req, res) => { res.writeHead(503); res.end("not ready"); });
+  const up = await listen(unhealthy);
+  const gateway = createGateway({ token: "test-secret", initialBackend: `http://127.0.0.1:${ap}` });
+  const port = await listen(gateway.server);
+  t.after(() => { gateway.server.close(); a.close(); unhealthy.close(); });
+  const response = await fetch(`http://127.0.0.1:${port}/admin/backend`, {
+    method: "PUT", headers: { authorization: "Bearer test-secret", "content-type": "application/json" },
+    body: JSON.stringify({ backend: `http://127.0.0.1:${up}`, expectedGeneration: 1 })
+  });
+  assert.equal(response.status, 503);
+  assert.equal((await get(port)).body, "A");
+});
