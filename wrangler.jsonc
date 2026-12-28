@@ -6,6 +6,9 @@
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
   "preview_urls": false,
+  "vars": {
+    "CHECKPOINT_GLOBAL_QUOTA_BYTES": "4294967296"
+  },
   "observability": {
     "enabled": true,
     "logs": {
@@ -25,20 +28,17 @@
       {
         "name": "SESSION_ROUTER",
         "class_name": "SessionRouterObject"
+      },
+      {
+        "name": "CHECKPOINT_QUOTA",
+        "class_name": "CheckpointQuotaObject"
       }
     ]
   },
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": ["SessionRouterObject"]
-    }
-  ],
-  "r2_buckets": [
-    {
-      "binding": "CHECKPOINTS",
-      "bucket_name": "symbiotyc-cloud-pc-checkpoints-eu",
-      "jurisdiction": "eu"
+      "new_sqlite_classes": ["SessionRouterObject", "CheckpointQuotaObject"]
     }
   ],
   "services": [
