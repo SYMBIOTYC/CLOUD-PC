@@ -102,6 +102,7 @@ function Expand-SafeArchive {
         [Parameter(Mandatory = $true)][string] $DestinationPath
     )
     Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
     [System.IO.Directory]::CreateDirectory($DestinationPath) | Out-Null
     $root = [System.IO.Path]::GetFullPath($DestinationPath).TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
     $archive = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
@@ -290,10 +291,10 @@ function Invoke-CloudPcRestore {
         if ($workspaceSwapped -and (Test-Path -LiteralPath $target)) {
             $failedWorkspace = "$target.cloudpc-failed-$([guid]::NewGuid().ToString('N'))"
             Move-Item -LiteralPath $target -Destination $failedWorkspace
-            if ($hadWorkspace -and $backup -and (Test-Path -LiteralPath $backup)) {
-                Move-Item -LiteralPath $backup -Destination $target
-            }
             Remove-Item -LiteralPath $failedWorkspace -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if ($hadWorkspace -and $backup -and (Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $target)) {
+            Move-Item -LiteralPath $backup -Destination $target
         }
         if ($leaseAcquired) {
             try {
