@@ -147,11 +147,11 @@ test("checkpoint manifest commits once and identical retries are idempotent", as
     workerId: "worker-a", leaseEpoch: 4, archiveSha256: "a".repeat(64),
     chunkCount: 2, encryption: "AES-256-GCM"
   };
-  const first = await router.fetch(new Request("https://do.internal/_checkpoint/commit", {
+  const first = await router.fetch(new Request("https://do.internal/_checkpoint/commit?session=session-a", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify(manifest)
   }));
-  const second = await router.fetch(new Request("https://do.internal/_checkpoint/commit", {
+  const second = await router.fetch(new Request("https://do.internal/_checkpoint/commit?session=session-a", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify(manifest)
   }));
@@ -167,10 +167,10 @@ test("checkpoint manifest rejects a conflicting checkpoint id", async () => {
     workerId: "worker-a", leaseEpoch: 4, archiveSha256: "a".repeat(64),
     chunkCount: 2, encryption: "AES-256-GCM"
   };
-  await router.fetch(new Request("https://do.internal/_checkpoint/commit", {
+  await router.fetch(new Request("https://do.internal/_checkpoint/commit?session=session-a", {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(base)
   }));
-  const conflict = await router.fetch(new Request("https://do.internal/_checkpoint/commit", {
+  const conflict = await router.fetch(new Request("https://do.internal/_checkpoint/commit?session=session-a", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ ...base, archiveSha256: "b".repeat(64) })
   }));
@@ -185,10 +185,10 @@ test("checkpoint manifest can be read after Durable Object hibernation", async (
     workerId: "worker-a", leaseEpoch: 4, archiveSha256: "a".repeat(64),
     chunkCount: 1, encryption: "AES-256-GCM"
   };
-  await router.fetch(new Request("https://do.internal/_checkpoint/commit", {
+  await router.fetch(new Request("https://do.internal/_checkpoint/commit?session=session-a", {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(manifest)
   }));
   const restarted = new SessionRouter({ storage: store }, env());
-  const response = await restarted.fetch(new Request("https://do.internal/_checkpoint/checkpoint-a"));
+  const response = await restarted.fetch(new Request("https://do.internal/_checkpoint/checkpoint-a?session=session-a"));
   assert.deepEqual(await response.json(), manifest);
 });
