@@ -8,11 +8,14 @@ function storage() {
     values,
     async get(key) { return values.get(key) ?? null; },
     async put(key, value) { values.set(key, structuredClone(value)); },
+    async list({ prefix = "" } = {}) { return new Map([...values.entries()].filter(([key]) => key.startsWith(prefix))); },
     async transaction(fn) {
       const draft = new Map(values);
       const txn = {
         get: async key => draft.get(key) ?? null,
-        put: async (key, value) => draft.set(key, structuredClone(value))
+        put: async (key, value) => draft.set(key, structuredClone(value)),
+        delete: async key => draft.delete(key),
+        list: async ({ prefix = "" } = {}) => new Map([...draft.entries()].filter(([key]) => key.startsWith(prefix)))
       };
       const result = await fn(txn);
       values.clear();
@@ -189,7 +192,7 @@ test("checkpoint manifest rejects a conflicting checkpoint id", async () => {
   const base = {
     schemaVersion: 1, sessionId: "session-a", checkpointId: "checkpoint-a",
     workerId: "worker-a", leaseEpoch: 4, archiveSha256: "a".repeat(64),
-    chunkCount: 2, encryption: "AES-256-GCM"
+    chunkCount: 1, chunkSize: 7 * 1024 * 1024, encryption: "AES-256-GCM"
   };
   await addCheckpointChunk(router, "checkpoint-a", 0);
   await router.fetch(new Request("https://do.internal/_checkpoint/commit?session=session-a", {
@@ -216,5 +219,9 @@ test("checkpoint manifest can be read after Durable Object hibernation", async (
   }));
   const restarted = new SessionRouter({ storage: store }, env());
   const response = await restarted.fetch(new Request("https://do.internal/_checkpoint/checkpoint-a?session=session-a"));
-  assert.deepEqual(await response.json(), manifest);
+  const restored = await response.json();
+  assert.equal(restored.archiveSha256, manifest.archiveSha256);
+  assert.equal(restored.checkpointId, manifest.checkpointId);
+  assert.equal(restored.totalBytes, 5);
+  assert.ok(restored.committedAt);
 });
