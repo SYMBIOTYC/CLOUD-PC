@@ -1,0 +1,20 @@
+name: Windows restore adapter tests
+
+on:
+  push:
+    branches: [main, "p3/**"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-restore:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test PowerShell checkpoint and restore helpers
+        shell: pwsh
+        run: ./windows/CloudPcCheckpoint.Tests.ps1

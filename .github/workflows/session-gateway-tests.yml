@@ -2,7 +2,7 @@ name: Session Gateway tests
 
 on:
   push:
-    branches: [main, "p1/**", "p2/**", "p1-p2/**"]
+    branches: [main, "p1/**", "p2/**", "p1-p2/**", "p3/**"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -20,4 +20,6 @@ jobs:
         with:
           node-version: 22
       - name: Run gateway tests
-        run: node --test
+        run: node --test --test-force-exit
+      - name: Bundle Cloudflare Worker and validate bindings
+        run: npx --yes wrangler@latest deploy --dry-run --outdir=dist
