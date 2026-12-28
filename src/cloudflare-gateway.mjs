@@ -256,6 +256,92 @@ async function commitCheckpoint(request, env, sessionId, checkpointId, stub) {
   return response;
 }
 
+function buildBackendHeaders(request, route) {
+  const headers = new Headers(request.headers);
+  const websocket = request.headers.get("upgrade")?.toLowerCase() === "websocket";
+  const blocked = [
+    "cf-access-jwt-assertion", "cf-access-client-id", "cf-access-client-secret",
+    "x-cloud-pc-internal-token", "x-worker-authorization",
+    "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailer", "transfer-encoding"
+  ];
+  if (!websocket) blocked.push("connection", "upgrade");
+  for (const name of blocked) headers.delete(name);
+  headers.set("x-cloud-pc-session", route.sessionId);
+  headers.set("x-cloud-pc-lease-epoch", String(route.leaseEpoch));
+  headers.set("x-cloud-pc-generation", String(route.generation));
+  return headers;
+}
+
+async function proxySession(request, env, sessionId, suffix, stub) {
+  const stateResponse = await stub.fetch(new Request("https://session.internal/_route"));
+  if (!stateResponse.ok) return json(503, { error: "SESSION_ROUTE_STATE_UNAVAILABLE" });
+  const state = await stateResponse.json();
+  const route = state.route;
+  if (!route || route.sessionId !== sessionId) return json(503, { error: "SESSION_ROUTE_NOT_CONFIGURED" });
+  let lease;
+  try {
+    const result = await groupCall(env, "validate", {
+      session_id: sessionId, worker_id: route.workerId, lease_epoch: route.leaseEpoch
+    });
+    lease = result.lease;
+  } catch (error) {
+    const code = error?.message || "SESSION_LEASE_STALE";
+    return json(code === "SESSION_LEASE_STALE" ? 409 : 503, { error: code });
+  }
+  if (!lease?.expires_at || Date.parse(lease.expires_at) <= Date.now()) {
+    return json(409, { error: "SESSION_LEASE_EXPIRED" });
+  }
+
+  const target = new URL(route.backendUrl);
+  const backendPath = suffix === "/proxy" ? "/" : suffix.slice("/proxy".length);
+  target.pathname = backendPath.startsWith("/") ? backendPath : "/" + backendPath;
+  target.search = new URL(request.url).search;
+  const headers = buildBackendHeaders(request, route);
+  const fetchImpl = env.FETCH_BACKEND || fetch;
+  try {
+    if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+      const upstreamResponse = await fetchImpl(new Request(target, {
+        method: "GET", headers, redirect: "manual"
+      }));
+      if (upstreamResponse.status !== 101 || !upstreamResponse.webSocket) return upstreamResponse;
+      const upstream = upstreamResponse.webSocket;
+      const pair = new WebSocketPair();
+      const client = pair[0];
+      const server = pair[1];
+      server.accept();
+      upstream.accept();
+      server.binaryType = "arraybuffer";
+      upstream.binaryType = "arraybuffer";
+      const relay = (from, to) => {
+        from.addEventListener("message", event => {
+          try { to.send(event.data); }
+          catch { try { from.close(1011, "Peer unavailable"); } catch { } }
+        });
+        from.addEventListener("close", event => {
+          const code = event.code === 1005 || event.code === 1006 ? 1000 : event.code;
+          try { to.close(code, event.reason || ""); } catch { }
+        });
+        from.addEventListener("error", () => {
+          try { to.close(1011, "Peer error"); } catch { }
+        });
+      };
+      relay(server, upstream);
+      relay(upstream, server);
+      const responseHeaders = new Headers();
+      const protocol = upstreamResponse.headers.get("sec-websocket-protocol");
+      if (protocol) responseHeaders.set("sec-websocket-protocol", protocol);
+      return new Response(null, { status: 101, headers: responseHeaders, webSocket: client });
+    }
+    const init = { method: request.method, headers, redirect: "manual" };
+    if (request.method !== "GET" && request.method !== "HEAD") init.body = request.body;
+    if (init.body) init.duplex = "half";
+    return await fetchImpl(new Request(target, init));
+  } catch {
+    return json(502, { error: "SESSION_BACKEND_UNAVAILABLE" });
+  }
+}
+
 async function checkpointManifest(request, env, sessionId, checkpointId, stub) {
   if (request.method !== "GET" || !safeId(checkpointId)) return json(405, { error: "METHOD_NOT_ALLOWED" });
   try { await requireLease(env, request, sessionId); }
@@ -354,8 +440,7 @@ export default {
     }
 
     if (suffix === "/proxy" || suffix.startsWith("/proxy/")) {
-      const rewritten = new Request("https://session.internal" + suffix, request);
-      return stub.fetch(rewritten);
+      return proxySession(request, env, sessionId, suffix, stub);
     }
     return json(404, { error: "NOT_FOUND" });
   }
