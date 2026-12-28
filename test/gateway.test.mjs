@@ -5,7 +5,12 @@ import net from "node:net";
 import { once } from "node:events";
 import { createGateway } from "../src/gateway.mjs";
 
-async function close(server) {\n  if (!server.listening) return;\n  server.closeAllConnections?.();\n  await new Promise(resolve => server.close(resolve));\n}\nasync function listen(server) {
+async function close(server) {
+  if (!server.listening) return;
+  server.closeAllConnections?.();
+  await new Promise(resolve => server.close(resolve));
+}
+async function listen(server) {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   return server.address().port;
