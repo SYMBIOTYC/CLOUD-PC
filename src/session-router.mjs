@@ -1,5 +1,10 @@
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const WORKER_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const MAX_CHUNK_BYTES = 7 * 1024 * 1024;
+const MAX_CHUNKS = 128;
+const MAX_SESSION_BYTES = 896 * 1024 * 1024;
+
+function chunkKey(checkpointId, index) { return `snapshot:${checkpointId}:chunk:${String(index).padStart(3, "0")}`; }
 
 function json(status, body) {
   return Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -64,8 +69,79 @@ export class SessionRouter {
     this.env = env;
   }
 
+  async storeCheckpointChunk(request, checkpointId, index, url) {
+    const sessionId = url.searchParams.get("session") || "";
+    if (!SESSION_ID.test(sessionId) || !SESSION_ID.test(checkpointId) ||
+        !Number.isSafeInteger(index) || index < 0 || index >= MAX_CHUNKS) {
+      return json(422, { error: "CHECKPOINT_CHUNK_ID_INVALID" });
+    }
+    const sha256 = request.headers.get("x-chunk-sha256") || "";
+    const iv = request.headers.get("x-chunk-iv") || "";
+    const keyId = request.headers.get("x-chunk-key-id") || "";
+    const workerId = request.headers.get("x-worker-id") || "";
+    const leaseEpoch = Number(request.headers.get("x-lease-epoch"));
+    const bytes = Number(request.headers.get("x-chunk-bytes"));
+    if (!/^[a-f0-9]{64}$/.test(sha256) || !/^[A-Za-z0-9+/]{16}$/.test(iv) ||
+        !/^[A-Za-z0-9._-]{1,64}$/.test(keyId) || !WORKER_ID.test(workerId) ||
+        !Number.isSafeInteger(leaseEpoch) || leaseEpoch < 1 ||
+        !Number.isSafeInteger(bytes) || bytes < 1 || bytes > MAX_CHUNK_BYTES) {
+      return json(422, { error: "CHECKPOINT_CHUNK_METADATA_INVALID" });
+    }
+    let ciphertext;
+    try { ciphertext = new Uint8Array(await request.arrayBuffer()); }
+    catch { return json(400, { error: "CHECKPOINT_CHUNK_BODY_INVALID" }); }
+    if (ciphertext.byteLength !== bytes + 16 || ciphertext.byteLength > MAX_CHUNK_BYTES + 16) {
+      return json(413, { error: "CHECKPOINT_CHUNK_SIZE_INVALID" });
+    }
+    const metadata = { sessionId, checkpointId, index, workerId, leaseEpoch, sha256, iv, keyId, bytes };
+    const key = chunkKey(checkpointId, index);
+    const result = await this.state.storage.transaction(async txn => {
+      if (await txn.get("checkpoint:" + checkpointId)) return "committed";
+      const existing = await txn.get(key);
+      if (existing) {
+        const old = existing.metadata;
+        return old.sessionId === sessionId && old.sha256 === sha256 &&
+          old.workerId === workerId && old.leaseEpoch === leaseEpoch && old.bytes === bytes
+          ? "replayed" : "conflict";
+      }
+      await txn.put(key, { ciphertext, metadata });
+      return "stored";
+    });
+    if (result === "committed") return json(409, { error: "CHECKPOINT_ALREADY_COMMITTED" });
+    if (result === "conflict") return json(409, { error: "CHECKPOINT_CHUNK_CONFLICT" });
+    return json(result === "stored" ? 201 : 200, { stored: true, replayed: result === "replayed", index, sha256 });
+  }
+
+  async readCheckpointChunk(checkpointId, index, url) {
+    const sessionId = url.searchParams.get("session") || "";
+    if (!SESSION_ID.test(sessionId) || !SESSION_ID.test(checkpointId) ||
+        !Number.isSafeInteger(index) || index < 0 || index >= MAX_CHUNKS) {
+      return json(422, { error: "CHECKPOINT_CHUNK_ID_INVALID" });
+    }
+    const value = await this.state.storage.get(chunkKey(checkpointId, index));
+    if (!value || value.metadata?.sessionId !== sessionId) return json(404, { error: "CHECKPOINT_CHUNK_NOT_FOUND" });
+    return new Response(value.ciphertext, {
+      status: 200,
+      headers: {
+        "content-type": "application/octet-stream",
+        "x-chunk-sha256": value.metadata.sha256,
+        "x-chunk-iv": value.metadata.iv,
+        "x-chunk-key-id": value.metadata.keyId,
+        "x-chunk-bytes": String(value.metadata.bytes),
+        "cache-control": "private, no-store"
+      }
+    });
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
+    const checkpointChunkMatch = url.pathname.match(/^\/_checkpoint\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/chunks\/(\d{1,3})$/);
+    if (checkpointChunkMatch && request.method === "PUT") {
+      return this.storeCheckpointChunk(request, checkpointChunkMatch[1], Number(checkpointChunkMatch[2]), url);
+    }
+    if (checkpointChunkMatch && request.method === "GET") {
+      return this.readCheckpointChunk(checkpointChunkMatch[1], Number(checkpointChunkMatch[2]), url);
+    }
     if (url.pathname === "/_checkpoint/commit" && request.method === "POST") {
       let manifest;
       try { manifest = await request.json(); }
@@ -75,28 +151,64 @@ export class SessionRouter {
           !SESSION_ID.test(manifest.checkpointId || "") ||
           !WORKER_ID.test(manifest.workerId || "") ||
           !Number.isSafeInteger(manifest.leaseEpoch) || manifest.leaseEpoch < 1 ||
-          !Number.isSafeInteger(manifest.chunkCount) || manifest.chunkCount < 1 || manifest.chunkCount > 512 ||
+          !Number.isSafeInteger(manifest.chunkCount) || manifest.chunkCount < 1 || manifest.chunkCount > MAX_CHUNKS ||
           !/^[a-f0-9]{64}$/.test(manifest.archiveSha256 || "") ||
-          manifest.encryption !== "AES-256-GCM") {
+          manifest.encryption !== "AES-256-GCM" || manifest.chunkSize !== MAX_CHUNK_BYTES) {
         return json(422, { error: "CHECKPOINT_MANIFEST_INVALID" });
       }
       if (url.searchParams.get("session") !== manifest.sessionId) {
         return json(422, { error: "CHECKPOINT_SESSION_MISMATCH" });
       }
-      const key = "checkpoint:" + manifest.checkpointId;
       const result = await this.state.storage.transaction(async txn => {
-        const existing = await txn.get(key);
+        const manifestKey = "checkpoint:" + manifest.checkpointId;
+        const existing = await txn.get(manifestKey);
         if (existing) {
-          if (existing.sessionId === manifest.sessionId &&
-              existing.archiveSha256 === manifest.archiveSha256 &&
-              existing.chunkCount === manifest.chunkCount) return "replayed";
-          return "conflict";
+          return existing.sessionId === manifest.sessionId &&
+            existing.archiveSha256 === manifest.archiveSha256 &&
+            existing.chunkCount === manifest.chunkCount ? "replayed" : "conflict";
         }
-        await txn.put(key, manifest);
+
+        let totalBytes = 0;
+        for (let index = 0; index < manifest.chunkCount; index += 1) {
+          const chunk = await txn.get(chunkKey(manifest.checkpointId, index));
+          const metadata = chunk?.metadata;
+          if (!metadata || metadata.sessionId !== manifest.sessionId ||
+              metadata.checkpointId !== manifest.checkpointId ||
+              metadata.index !== index || metadata.workerId !== manifest.workerId ||
+              metadata.leaseEpoch !== manifest.leaseEpoch ||
+              !/^[a-f0-9]{64}$/.test(metadata.sha256 || "") ||
+              !/^[A-Za-z0-9._-]{1,64}$/.test(metadata.keyId || "") ||
+              metadata.bytes < 1 || metadata.bytes > MAX_CHUNK_BYTES) return "chunks-invalid";
+          if (index < manifest.chunkCount - 1 && metadata.bytes !== MAX_CHUNK_BYTES) return "chunk-size-invalid";
+          totalBytes += metadata.bytes;
+          if (totalBytes > MAX_SESSION_BYTES) return "session-quota";
+        }
+
+        const previous = await txn.get("latest-checkpoint");
+        if (previous?.sessionId === manifest.sessionId && previous.checkpointId !== manifest.checkpointId) {
+          for (let index = 0; index < previous.chunkCount; index += 1) {
+            await txn.delete(chunkKey(previous.checkpointId, index));
+          }
+          await txn.delete("checkpoint:" + previous.checkpointId);
+        }
+        const committed = { ...manifest, totalBytes, committedAt: new Date().toISOString() };
+        await txn.put(manifestKey, committed);
+        await txn.put("latest-checkpoint", {
+          sessionId: manifest.sessionId,
+          checkpointId: manifest.checkpointId,
+          chunkCount: manifest.chunkCount,
+          totalBytes
+        });
         return "created";
       });
       if (result === "conflict") return json(409, { error: "CHECKPOINT_ID_CONFLICT" });
-      return json(result === "created" ? 201 : 200, { committed: true, replayed: result === "replayed" });
+      if (result === "chunks-invalid") return json(409, { error: "CHECKPOINT_CHUNK_MISSING_OR_STALE" });
+      if (result === "chunk-size-invalid") return json(422, { error: "CHECKPOINT_CHUNK_SIZE_INVALID" });
+      if (result === "session-quota") return json(507, { error: "CHECKPOINT_SESSION_QUOTA_EXCEEDED" });
+      const stored = await this.state.storage.get("checkpoint:" + manifest.checkpointId);
+      return json(result === "created" ? 201 : 200, {
+        committed: true, replayed: result === "replayed", manifest: stored
+      });
     }
     const checkpointMatch = url.pathname.match(/^\/_checkpoint\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/);
     if (request.method === "GET" && checkpointMatch) {
