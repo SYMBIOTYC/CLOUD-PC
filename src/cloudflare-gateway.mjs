@@ -20,10 +20,17 @@ function decodeKey(value) {
   return bytes;
 }
 
-async function checkpointCrypto(env) {
-  const raw = decodeKey(env.CHECKPOINT_ENCRYPTION_KEY);
+async function checkpointCrypto(env, keyId = env.CHECKPOINT_ENCRYPTION_ACTIVE_KEY_ID) {
+  let keyring;
+  try { keyring = JSON.parse(env.CHECKPOINT_ENCRYPTION_KEYS || ""); }
+  catch { throw new Error("CHECKPOINT_KEY_NOT_CONFIGURED"); }
+  if (!keyring || typeof keyring !== "object" || Array.isArray(keyring) ||
+      typeof keyId !== "string" || !/^[A-Za-z0-9._-]{1,64}$/.test(keyId)) {
+    throw new Error("CHECKPOINT_KEY_NOT_CONFIGURED");
+  }
+  const raw = decodeKey(keyring[keyId]);
   const key = await crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
-  return key;
+  return { key, keyId };
 }
 
 function objectKey(sessionId, checkpointId, index) {
@@ -175,17 +182,17 @@ async function uploadChunk(request, env, sessionId, checkpointId, index) {
     return json(422, { error: "CHECKPOINT_CHUNK_DIGEST_MISMATCH" });
   }
 
-  let key;
-  try { key = await checkpointCrypto(env); }
+  let cryptoInfo;
+  try { cryptoInfo = await checkpointCrypto(env); }
   catch (error) { return json(503, { error: error.message }); }
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const aad = new TextEncoder().encode(`${sessionId}:${checkpointId}:${index}`);
-  const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, key, plaintext);
+  const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, cryptoInfo.key, plaintext);
   const objectName = objectKey(sessionId, checkpointId, index);
   const metadata = {
     sessionId, checkpointId, index: String(index), workerId: lease.workerId,
     leaseEpoch: String(lease.leaseEpoch), sha256: digest,
-    iv: btoa(String.fromCharCode(...iv))
+    iv: btoa(String.fromCharCode(...iv)), keyId: cryptoInfo.keyId
   };
   const result = await env.CHECKPOINTS.put(objectName, ciphertext, {
     onlyIf: { etagDoesNotMatch: "*" },
@@ -269,8 +276,8 @@ async function downloadChunk(request, env, sessionId, checkpointId, index) {
       metadata.index !== String(index) || !/^[a-f0-9]{64}$/.test(metadata.sha256 || "")) {
     return json(409, { error: "CHECKPOINT_CHUNK_METADATA_INVALID" });
   }
-  let key;
-  try { key = await checkpointCrypto(env); }
+  let cryptoInfo;
+  try { cryptoInfo = await checkpointCrypto(env, metadata.keyId); }
   catch (error) { return json(503, { error: error.message }); }
   const ciphertext = await object.arrayBuffer();
   const iv = Uint8Array.from(atob(metadata.iv || ""), c => c.charCodeAt(0));
@@ -278,7 +285,7 @@ async function downloadChunk(request, env, sessionId, checkpointId, index) {
   const aad = new TextEncoder().encode(`${sessionId}:${checkpointId}:${index}`);
   let plaintext;
   try {
-    plaintext = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, key, ciphertext));
+    plaintext = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, cryptoInfo.key, ciphertext));
   } catch {
     return json(409, { error: "CHECKPOINT_CHUNK_AUTHENTICATION_FAILED" });
   }
