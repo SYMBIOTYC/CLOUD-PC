@@ -103,6 +103,7 @@ export class SessionRouter {
       if (existing) {
         const existingData = await txn.get(key);
         if (!existingData) {
+          metadata.createdAt = Date.now();
           await txn.put(key, ciphertext);
           await txn.put(metadataKey, metadata);
           return "stored";
