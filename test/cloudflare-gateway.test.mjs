@@ -37,39 +37,120 @@ async function makeAccess() {
   };
 }
 
-function makeR2() {
-  const objects = new Map();
+function makeQuota() {
+  const reservations = new Map();
+  let usedBytes = 0;
+  const maxBytes = 4 * 1024 * 1024 * 1024;
+  const object = {
+    reservations,
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      const body = await request.json();
+      if (path === "/reserve") {
+        const key = `${body.sessionId}:${body.checkpointId}:${body.index}`;
+        const old = reservations.get(key);
+        if (old) return Response.json({ reserved: true, replayed: true, usedBytes, maxBytes });
+        if (usedBytes + body.bytes > maxBytes) return Response.json({ error: "quota" }, { status: 507 });
+        reservations.set(key, body);
+        usedBytes += body.bytes;
+        return Response.json({ reserved: true, replayed: false, usedBytes, maxBytes }, { status: 201 });
+      }
+      if (path === "/release") {
+        const key = `${body.sessionId}:${body.checkpointId}:${body.index}`;
+        const old = reservations.get(key);
+        if (old) { usedBytes -= old.bytes; reservations.delete(key); }
+        return Response.json({ released: true, usedBytes });
+      }
+      if (path === "/prune") {
+        for (const [key, value] of reservations) {
+          if (value.sessionId === body.sessionId && value.checkpointId !== body.keepCheckpointId) {
+            usedBytes -= value.bytes;
+            reservations.delete(key);
+          }
+        }
+        return Response.json({ usedBytes });
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    }
+  };
+  return { idFromName: name => name, get: () => object, object };
+}
+
+function makeSessionStub({ route = null } = {}) {
+  const chunks = new Map();
+  const manifests = new Map();
   return {
-    objects,
-    async put(key, body, options = {}) {
-      if (options.onlyIf?.etagDoesNotMatch === "*" && objects.has(key)) return null;
-      const bytes = Buffer.from(body);
-      const object = { bytes, customMetadata: options.customMetadata || {} };
-      objects.set(key, object);
-      return { etag: "etag" };
-    },
-    async head(key) {
-      const item = objects.get(key);
-      return item ? { customMetadata: item.customMetadata } : null;
-    },
-    async get(key) {
-      const item = objects.get(key);
-      return item ? {
-        customMetadata: item.customMetadata,
-        arrayBuffer: async () => item.bytes.buffer.slice(item.bytes.byteOffset, item.bytes.byteOffset + item.bytes.byteLength)
-      } : null;
+    chunks, manifests, route,
+    async fetch(request) {
+      const url = new URL(request.url);
+      if (url.pathname === "/_route") {
+        return Response.json({ active: Boolean(this.route), generation: this.route?.generation ?? 0, route: this.route });
+      }
+      const match = url.pathname.match(/^\/_checkpoint\/([A-Za-z0-9._-]+)\/chunks\/(\d+)$/);
+      if (match && request.method === "PUT") {
+        const checkpointId = match[1];
+        const index = Number(match[2]);
+        const key = `${checkpointId}:${index}`;
+        const metadata = {
+          sessionId: url.searchParams.get("session"), checkpointId, index,
+          workerId: request.headers.get("x-worker-id"),
+          leaseEpoch: Number(request.headers.get("x-lease-epoch")),
+          sha256: request.headers.get("x-chunk-sha256"),
+          iv: request.headers.get("x-chunk-iv"),
+          keyId: request.headers.get("x-chunk-key-id"),
+          bytes: Number(request.headers.get("x-chunk-bytes"))
+        };
+        const ciphertext = new Uint8Array(await request.arrayBuffer());
+        const existing = chunks.get(key);
+        if (existing) return existing.metadata.sha256 === metadata.sha256
+          ? Response.json({ stored: true, replayed: true }, { status: 200 })
+          : Response.json({ error: "conflict" }, { status: 409 });
+        chunks.set(key, { ciphertext, metadata });
+        return Response.json({ stored: true, replayed: false }, { status: 201 });
+      }
+      if (match && request.method === "GET") {
+        const value = chunks.get(`${match[1]}:${Number(match[2])}`);
+        if (!value) return Response.json({ error: "missing" }, { status: 404 });
+        return new Response(value.ciphertext, {
+          headers: {
+            "x-chunk-sha256": value.metadata.sha256,
+            "x-chunk-iv": value.metadata.iv,
+            "x-chunk-key-id": value.metadata.keyId,
+            "x-chunk-bytes": String(value.metadata.bytes)
+          }
+        });
+      }
+      if (url.pathname === "/_checkpoint/commit" && request.method === "POST") {
+        const manifest = await request.json();
+        for (let index = 0; index < manifest.chunkCount; index += 1) {
+          const chunk = chunks.get(`${manifest.checkpointId}:${index}`);
+          if (!chunk || chunk.metadata.sessionId !== manifest.sessionId ||
+              chunk.metadata.workerId !== manifest.workerId ||
+              chunk.metadata.leaseEpoch !== manifest.leaseEpoch) {
+            return Response.json({ error: "missing or stale chunk" }, { status: 409 });
+          }
+        }
+        manifests.set(manifest.checkpointId, manifest);
+        return Response.json({ committed: true, manifest }, { status: 201 });
+      }
+      const manifestMatch = url.pathname.match(/^\/_checkpoint\/([A-Za-z0-9._-]+)$/);
+      if (manifestMatch && request.method === "GET") {
+        const manifest = manifests.get(manifestMatch[1]);
+        return manifest ? Response.json(manifest) : Response.json({ error: "missing" }, { status: 404 });
+      }
+      return Response.json({ error: "unexpected" }, { status: 404 });
     }
   };
 }
 
-function environment(access, r2, routerStub) {
+function environment(access, quota, routerStub) {
   return {
     ACCESS_TEAM_DOMAIN: "https://team.cloudflareaccess.com",
     ACCESS_AUD: "gateway-app",
     FETCH_ACCESS: access.fetch,
     CHECKPOINT_ENCRYPTION_KEYS: JSON.stringify({ "key-1": Buffer.alloc(32, 9).toString("base64") }),
     CHECKPOINT_ENCRYPTION_ACTIVE_KEY_ID: "key-1",
-    CHECKPOINTS: r2,
+    CHECKPOINT_QUOTA: quota,
     GROUP_INTERNAL_TOKEN: "g".repeat(48),
     GROUP: {
       async fetch(_url, init) {
@@ -100,9 +181,9 @@ function headers(access, digest) {
 
 test("Gateway encrypts uploaded checkpoint chunks in R2 and decrypts verified chunks on restore", async () => {
   const access = await makeAccess();
-  const r2 = makeR2();
-  const stub = { async fetch() { return Response.json({}); } };
-  const env = environment(access, r2, stub);
+  const quota = makeQuota();
+  const stub = makeSessionStub();
+  const env = environment(access, quota, stub);
   const plaintext = Buffer.from("Windows workspace snapshot chunk");
   const digest = createHash("sha256").update(plaintext).digest("hex");
   const upload = await gateway.fetch(new Request(
@@ -110,10 +191,11 @@ test("Gateway encrypts uploaded checkpoint chunks in R2 and decrypts verified ch
     { method: "PUT", headers: headers(access, digest), body: plaintext }
   ), env);
   assert.equal(upload.status, 201);
-  const stored = [...r2.objects.values()][0];
-  assert.notDeepEqual(stored.bytes, plaintext);
-  assert.equal(stored.customMetadata.sha256, digest);
-  assert.equal(stored.customMetadata.keyId, "key-1");
+  const stored = stub.chunks.get("checkpoint-a:0");
+  assert.notDeepEqual(Buffer.from(stored.ciphertext), plaintext);
+  assert.equal(stored.metadata.sha256, digest);
+  assert.equal(stored.metadata.keyId, "key-1");
+  assert.equal(quota.object.reservations.size, 1);
 
   const download = await gateway.fetch(new Request(
     "https://gateway.example/v1/sessions/session-a/checkpoints/checkpoint-a/chunks/0",
@@ -176,9 +258,11 @@ test("Gateway commit requires every encrypted chunk to belong to the current fen
     }
   ), env);
   assert.equal(commit.status, 201);
-  assert.equal(manifest.sessionId, "session-a");
-  assert.equal(manifest.chunkCount, 1);
-  assert.equal(manifest.encryption, "AES-256-GCM");
+  const committed = await commit.json();
+  assert.equal(committed.manifest.sessionId, "session-a");
+  assert.equal(committed.manifest.chunkCount, 1);
+  assert.equal(committed.manifest.encryption, "AES-256-GCM");
+  assert.equal(committed.quotaPrunePending, false);
 });
 
 test("Gateway refuses proxy route promotion if GROUP rejects the Worker lease", async () => {
