@@ -16,7 +16,7 @@ function backend(name) {
     res.end(name);
   });
   server.on("upgrade", (req, socket) => {
-    socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Backend: ${name}\r\n\r\n`);
     socket.on("data", data => socket.write(data));
   });
   return server;
@@ -95,16 +95,18 @@ test("existing websocket remains pinned to old backend while new websocket uses 
       socket.on("data", chunk => { data += chunk.toString(); if (data.includes("101 Switching")) { clearTimeout(timeout); resolve(); } });
       socket.on("error", reject);
     });
-    return socket;
+    return { socket, response: data };
   }
-  const oldSocket = await connectWs();
+  const old = await connectWs();
   const switched = await fetch(`http://127.0.0.1:${port}/admin/backend`, {
     method: "PUT", headers: { authorization: "Bearer test-secret", "content-type": "application/json" },
     body: JSON.stringify({ backend: `http://127.0.0.1:${bp}`, expectedGeneration: 1 })
   });
   assert.equal(switched.status, 200);
-  const newSocket = await connectWs();
-  assert.equal(oldSocket.destroyed, false);
-  assert.equal(newSocket.destroyed, false);
-  oldSocket.destroy(); newSocket.destroy();
+  const fresh = await connectWs();
+  assert.match(old.response, /X-Backend: A/i);
+  assert.match(fresh.response, /X-Backend: B/i);
+  assert.equal(old.socket.destroyed, false);
+  assert.equal(fresh.socket.destroyed, false);
+  old.socket.destroy(); fresh.socket.destroy();
 });
