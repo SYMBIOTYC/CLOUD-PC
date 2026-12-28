@@ -25,24 +25,24 @@ test("R2 adapter stores and retrieves checkpoint bytes without text conversion",
   const bucket = bucketFake();
   const storage = new R2CheckpointStorage(bucket);
   const data = Buffer.from([0, 1, 2, 250, 255]);
-  await storage.put("sessions/s1/blob", data);
-  assert.deepEqual(await storage.get("sessions/s1/blob"), data);
+  await storage.put("cloud-pc/v1/sessions/s1/blob", data);
+  assert.deepEqual(await storage.get("cloud-pc/v1/sessions/s1/blob"), data);
 });
 
 test("R2 adapter implements atomic create-if-absent", async () => {
   const bucket = bucketFake();
   const storage = new R2CheckpointStorage(bucket);
-  assert.equal(await storage.putIfAbsent("sessions/s1/manifest/key", Buffer.from("one")), true);
-  assert.equal(await storage.putIfAbsent("sessions/s1/manifest/key", Buffer.from("two")), false);
-  assert.equal((await storage.get("sessions/s1/manifest/key")).toString(), "one");
+  assert.equal(await storage.putIfAbsent("cloud-pc/v1/sessions/s1/manifest/key", Buffer.from("one")), true);
+  assert.equal(await storage.putIfAbsent("cloud-pc/v1/sessions/s1/manifest/key", Buffer.from("two")), false);
+  assert.equal((await storage.get("cloud-pc/v1/sessions/s1/manifest/key")).toString(), "one");
 });
 
 test("R2 adapter deletes objects and reports missing keys", async () => {
   const bucket = bucketFake();
   const storage = new R2CheckpointStorage(bucket);
-  await storage.put("sessions/s1/blob", Buffer.from("x"));
-  await storage.delete("sessions/s1/blob");
-  assert.equal(await storage.get("sessions/s1/blob"), null);
+  await storage.put("cloud-pc/v1/sessions/s1/blob", Buffer.from("x"));
+  await storage.delete("cloud-pc/v1/sessions/s1/blob");
+  assert.equal(await storage.get("cloud-pc/v1/sessions/s1/blob"), null);
 });
 
 test("R2 adapter rejects unsafe or cross-tenant object keys", async () => {
