@@ -139,3 +139,56 @@ test("proxy fails closed when GROUP no longer recognizes the lease", async () =>
   const response = await router.fetch(new Request("https://do.internal/proxy/"));
   assert.equal(response.status, 409);
 });
+
+test("checkpoint manifest commits once and identical retries are idempotent", async () => {
+  const router = new SessionRouter({ storage: storage() }, env());
+  const manifest = {
+    schemaVersion: 1, sessionId: "session-a", checkpointId: "checkpoint-a",
+    workerId: "worker-a", leaseEpoch: 4, archiveSha256: "a".repeat(64),
+    chunkCount: 2, encryption: "AES-256-GCM"
+  };
+  const first = await router.fetch(new Request("https://do.internal/_checkpoint/commit", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify(manifest)
+  }));
+  const second = await router.fetch(new Request("https://do.internal/_checkpoint/commit", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify(manifest)
+  }));
+  assert.equal(first.status, 201);
+  assert.equal(second.status, 200);
+  assert.equal((await second.json()).replayed, true);
+});
+
+test("checkpoint manifest rejects a conflicting checkpoint id", async () => {
+  const router = new SessionRouter({ storage: storage() }, env());
+  const base = {
+    schemaVersion: 1, sessionId: "session-a", checkpointId: "checkpoint-a",
+    workerId: "worker-a", leaseEpoch: 4, archiveSha256: "a".repeat(64),
+    chunkCount: 2, encryption: "AES-256-GCM"
+  };
+  await router.fetch(new Request("https://do.internal/_checkpoint/commit", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(base)
+  }));
+  const conflict = await router.fetch(new Request("https://do.internal/_checkpoint/commit", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ...base, archiveSha256: "b".repeat(64) })
+  }));
+  assert.equal(conflict.status, 409);
+});
+
+test("checkpoint manifest can be read after Durable Object hibernation", async () => {
+  const store = storage();
+  const router = new SessionRouter({ storage: store }, env());
+  const manifest = {
+    schemaVersion: 1, sessionId: "session-a", checkpointId: "checkpoint-a",
+    workerId: "worker-a", leaseEpoch: 4, archiveSha256: "a".repeat(64),
+    chunkCount: 1, encryption: "AES-256-GCM"
+  };
+  await router.fetch(new Request("https://do.internal/_checkpoint/commit", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(manifest)
+  }));
+  const restarted = new SessionRouter({ storage: store }, env());
+  const response = await restarted.fetch(new Request("https://do.internal/_checkpoint/checkpoint-a"));
+  assert.deepEqual(await response.json(), manifest);
+});
