@@ -1,6 +1,6 @@
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const CHUNK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const DEFAULT_GLOBAL_QUOTA = 4 * 1024 * 1024 * 1024;
+const DEFAULT_GLOBAL_QUOTA = 1 * 1024 * 1024 * 1024;
 const MAX_CHUNK_BYTES = 7 * 1024 * 1024 + 16;
 const RESERVATION_TTL_MS = 24 * 60 * 60 * 1000;
 
