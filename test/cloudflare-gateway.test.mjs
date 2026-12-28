@@ -179,7 +179,7 @@ function headers(access, digest) {
   };
 }
 
-test("Gateway encrypts uploaded checkpoint chunks in R2 and decrypts verified chunks on restore", async () => {
+test("Gateway encrypts uploaded checkpoint chunks in Durable Object storage and decrypts verified chunks on restore", async () => {
   const access = await makeAccess();
   const quota = makeQuota();
   const stub = makeSessionStub();
