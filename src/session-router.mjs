@@ -43,12 +43,15 @@ async function validateLease(env, route) {
 
 function proxyHeaders(request, route) {
   const headers = new Headers(request.headers);
-  for (const name of [
+  const websocket = request.headers.get("upgrade")?.toLowerCase() === "websocket";
+  const blocked = [
     "cf-access-jwt-assertion", "cf-access-client-id", "cf-access-client-secret",
     "x-cloud-pc-internal-token", "x-worker-authorization",
-    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-    "te", "trailer", "transfer-encoding", "upgrade"
-  ]) headers.delete(name);
+    "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailer", "transfer-encoding"
+  ];
+  if (!websocket) blocked.push("connection", "upgrade");
+  for (const name of blocked) headers.delete(name);
   headers.set("x-cloud-pc-session", route.sessionId);
   headers.set("x-cloud-pc-lease-epoch", String(route.leaseEpoch));
   headers.set("x-cloud-pc-generation", String(route.generation));
@@ -71,13 +74,14 @@ export class SessionRouter {
 
     const route = await this.state.storage.get("route");
     if (!route) return json(503, { error: "SESSION_ROUTE_NOT_CONFIGURED" });
-    if (Date.parse(route.leaseExpiresAt) <= Date.now()) {
-      return json(409, { error: "SESSION_LEASE_EXPIRED" });
-    }
-    try { await validateLease(this.env, route); }
+    let authoritativeLease;
+    try { authoritativeLease = await validateLease(this.env, route); }
     catch (error) {
       const code = error?.message || "GROUP_LEASE_VALIDATION_FAILED";
       return json(code === "SESSION_LEASE_STALE" ? 409 : 503, { error: code });
+    }
+    if (!authoritativeLease?.expires_at || Date.parse(authoritativeLease.expires_at) <= Date.now()) {
+      return json(409, { error: "SESSION_LEASE_EXPIRED" });
     }
 
     const suffix = url.pathname.startsWith("/proxy/") ? url.pathname.slice("/proxy".length) :
@@ -127,25 +131,29 @@ export class SessionRouter {
       workerId: body.workerId,
       leaseEpoch: body.leaseEpoch,
       backendUrl,
-      generation: generation + 1,
-      leaseExpiresAt: body.leaseExpiresAt
+      generation: generation + 1
     };
-    if (typeof candidate.leaseExpiresAt !== "string" ||
-        !Number.isFinite(Date.parse(candidate.leaseExpiresAt)) ||
-        Date.parse(candidate.leaseExpiresAt) <= Date.now()) {
-      return json(422, { error: "SESSION_LEASE_EXPIRY_INVALID" });
-    }
-    try { await validateLease(this.env, candidate); }
+    let authoritativeLease;
+    try { authoritativeLease = await validateLease(this.env, candidate); }
     catch (error) {
       const code = error?.message || "GROUP_LEASE_VALIDATION_FAILED";
       return json(code === "SESSION_LEASE_STALE" ? 409 : 503, { error: code });
     }
+    if (!authoritativeLease?.expires_at || Date.parse(authoritativeLease.expires_at) <= Date.now()) {
+      return json(409, { error: "SESSION_LEASE_EXPIRED" });
+    }
+    candidate.leaseExpiresAt = authoritativeLease.expires_at;
 
-    const latest = await this.state.storage.get("route");
-    if ((latest?.generation ?? 0) !== generation) {
+    const committed = await this.state.storage.transaction(async txn => {
+      const latest = await txn.get("route");
+      if ((latest?.generation ?? 0) !== generation) return false;
+      await txn.put("route", candidate);
+      return true;
+    });
+    if (!committed) {
+      const latest = await this.state.storage.get("route");
       return json(409, { error: "SESSION_ROUTE_GENERATION_CONFLICT", generation: latest?.generation ?? 0 });
     }
-    await this.state.storage.put("route", candidate);
     return json(200, { active: true, generation: candidate.generation, workerId: candidate.workerId, leaseEpoch: candidate.leaseEpoch });
   }
 }
