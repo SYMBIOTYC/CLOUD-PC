@@ -7,10 +7,16 @@ import { createGateway } from "../src/gateway.mjs";
 
 async function close(server) {
   if (!server.listening) return;
+  for (const socket of server.__testSockets ?? []) socket.destroy();
   server.closeAllConnections?.();
   await new Promise(resolve => server.close(resolve));
 }
 async function listen(server) {
+  server.__testSockets = new Set();
+  server.on("connection", socket => {
+    server.__testSockets.add(socket);
+    socket.once("close", () => server.__testSockets.delete(socket));
+  });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   return server.address().port;
