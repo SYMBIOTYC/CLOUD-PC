@@ -34,7 +34,7 @@ function env({ valid = true, fetchImpl } = {}) {
         assert.equal(body.lease_epoch, 4);
         return Response.json(valid ? {
           valid: true,
-          lease: { expires_at: "2026-12-28T10:01:00.000Z" }
+          lease: { expires_at: new Date(Date.now() + 60_000).toISOString() }
         } : { valid: false, lease: null });
       }
     },
@@ -95,7 +95,7 @@ test("route promotion uses compare-and-swap generation", async () => {
   await store.put("route", {
     sessionId: "session-a", workerId: "worker-a", leaseEpoch: 4,
     backendUrl: "https://runner.workers.dev", generation: 2,
-    leaseExpiresAt: "2026-12-28T10:01:00.000Z"
+    leaseExpiresAt: new Date(Date.now() + 60_000).toISOString()
   });
   const response = await router.fetch(new Request("https://do.internal/_route", {
     method: "PUT", headers: { "content-type": "application/json" },
