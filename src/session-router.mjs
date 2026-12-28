@@ -1,0 +1,151 @@
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const WORKER_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+function json(status, body) {
+  return Response.json(body, { status, headers: { "cache-control": "no-store" } });
+}
+
+function allowedBackend(value, env) {
+  let url;
+  try { url = new URL(value); } catch { throw new Error("BACKEND_URL_INVALID"); }
+  if (url.protocol !== "https:" || url.username || url.password ||
+      url.pathname !== "/" || url.search || url.hash) throw new Error("BACKEND_URL_INVALID");
+  const suffixes = String(env.BACKEND_HOST_SUFFIXES || "").split(",").map(x => x.trim().toLowerCase()).filter(Boolean);
+  const host = url.hostname.toLowerCase();
+  if (!suffixes.length || !suffixes.some(suffix => host === suffix || host.endsWith("." + suffix))) {
+    throw new Error("BACKEND_HOST_NOT_ALLOWED");
+  }
+  return url.origin;
+}
+
+async function validateLease(env, route) {
+  if (!env?.GROUP || typeof env.GROUP.fetch !== "function" ||
+      typeof env.GROUP_INTERNAL_TOKEN !== "string" || env.GROUP_INTERNAL_TOKEN.length < 32) {
+    throw new Error("GROUP_LEASE_AUTHORITY_UNAVAILABLE");
+  }
+  const response = await env.GROUP.fetch("https://group.internal/internal/cloud-pc/leases/validate", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-cloud-pc-internal-token": env.GROUP_INTERNAL_TOKEN
+    },
+    body: JSON.stringify({
+      session_id: route.sessionId,
+      worker_id: route.workerId,
+      lease_epoch: route.leaseEpoch
+    })
+  });
+  if (!response.ok) throw new Error("GROUP_LEASE_VALIDATION_FAILED");
+  const result = await response.json();
+  if (result.valid !== true) throw new Error("SESSION_LEASE_STALE");
+  return result.lease;
+}
+
+function proxyHeaders(request, route) {
+  const headers = new Headers(request.headers);
+  for (const name of [
+    "cf-access-jwt-assertion", "cf-access-client-id", "cf-access-client-secret",
+    "x-cloud-pc-internal-token", "x-worker-authorization",
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailer", "transfer-encoding", "upgrade"
+  ]) headers.delete(name);
+  headers.set("x-cloud-pc-session", route.sessionId);
+  headers.set("x-cloud-pc-lease-epoch", String(route.leaseEpoch));
+  headers.set("x-cloud-pc-generation", String(route.generation));
+  return headers;
+}
+
+export class SessionRouter {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === "/_route" && request.method === "PUT") return this.updateRoute(request);
+    if (url.pathname === "/_route" && request.method === "GET") {
+      const route = await this.state.storage.get("route");
+      return json(200, { active: Boolean(route), generation: route?.generation ?? 0 });
+    }
+
+    const route = await this.state.storage.get("route");
+    if (!route) return json(503, { error: "SESSION_ROUTE_NOT_CONFIGURED" });
+    if (Date.parse(route.leaseExpiresAt) <= Date.now()) {
+      return json(409, { error: "SESSION_LEASE_EXPIRED" });
+    }
+    try { await validateLease(this.env, route); }
+    catch (error) {
+      const code = error?.message || "GROUP_LEASE_VALIDATION_FAILED";
+      return json(code === "SESSION_LEASE_STALE" ? 409 : 503, { error: code });
+    }
+
+    const suffix = url.pathname.startsWith("/proxy/") ? url.pathname.slice("/proxy".length) :
+      url.pathname === "/proxy" ? "/" : null;
+    if (suffix === null) return json(404, { error: "NOT_FOUND" });
+    const target = new URL(route.backendUrl);
+    target.pathname = suffix.startsWith("/") ? suffix : "/" + suffix;
+    target.search = url.search;
+    const headers = proxyHeaders(request, route);
+    const init = {
+      method: request.method,
+      headers,
+      redirect: "manual"
+    };
+    if (request.method !== "GET" && request.method !== "HEAD") init.body = request.body;
+    if (init.body) init.duplex = "half";
+    try {
+      return await (this.env.FETCH || fetch)(new Request(target, init));
+    } catch {
+      return json(502, { error: "SESSION_BACKEND_UNAVAILABLE" });
+    }
+  }
+
+  async updateRoute(request) {
+    let body;
+    try { body = await request.json(); }
+    catch { return json(400, { error: "INVALID_JSON" }); }
+    const allowed = new Set(["sessionId", "workerId", "leaseEpoch", "backendUrl", "expectedGeneration"]);
+    if (!body || typeof body !== "object" || Array.isArray(body) ||
+        Object.keys(body).some(key => !allowed.has(key)) ||
+        !SESSION_ID.test(body.sessionId || "") || !WORKER_ID.test(body.workerId || "") ||
+        !Number.isSafeInteger(body.leaseEpoch) || body.leaseEpoch < 1 ||
+        !Number.isSafeInteger(body.expectedGeneration) || body.expectedGeneration < 0) {
+      return json(422, { error: "SESSION_ROUTE_INVALID" });
+    }
+    let backendUrl;
+    try { backendUrl = allowedBackend(body.backendUrl, this.env); }
+    catch (error) { return json(422, { error: error.message }); }
+
+    const current = await this.state.storage.get("route");
+    const generation = current?.generation ?? 0;
+    if (generation !== body.expectedGeneration) {
+      return json(409, { error: "SESSION_ROUTE_GENERATION_CONFLICT", generation });
+    }
+    const candidate = {
+      sessionId: body.sessionId,
+      workerId: body.workerId,
+      leaseEpoch: body.leaseEpoch,
+      backendUrl,
+      generation: generation + 1,
+      leaseExpiresAt: body.leaseExpiresAt
+    };
+    if (typeof candidate.leaseExpiresAt !== "string" ||
+        !Number.isFinite(Date.parse(candidate.leaseExpiresAt)) ||
+        Date.parse(candidate.leaseExpiresAt) <= Date.now()) {
+      return json(422, { error: "SESSION_LEASE_EXPIRY_INVALID" });
+    }
+    try { await validateLease(this.env, candidate); }
+    catch (error) {
+      const code = error?.message || "GROUP_LEASE_VALIDATION_FAILED";
+      return json(code === "SESSION_LEASE_STALE" ? 409 : 503, { error: code });
+    }
+
+    const latest = await this.state.storage.get("route");
+    if ((latest?.generation ?? 0) !== generation) {
+      return json(409, { error: "SESSION_ROUTE_GENERATION_CONFLICT", generation: latest?.generation ?? 0 });
+    }
+    await this.state.storage.put("route", candidate);
+    return json(200, { active: true, generation: candidate.generation, workerId: candidate.workerId, leaseEpoch: candidate.leaseEpoch });
+  }
+}
