@@ -7,7 +7,7 @@
 
 - **Edge Gateway:** `src/cloudflare-gateway.mjs` is a Cloudflare Worker entrypoint. The stable Worker URL is the ingress; all session routes require a verified Cloudflare Access JWT assertion. `/health` is read-only.
 - **Durable routing:** `SessionRouterObject` stores per-session backend, route generation and lease identity in Durable Object SQLite storage. Route promotion uses compare-and-swap generation and validates the current GROUP lease before committing. Every proxied HTTP/WebSocket request revalidates the lease through the GROUP Service Binding. Existing WebSocket connections remain attached to their original backend; new connections use the promoted route.
-- **Persistent checkpoint objects:** R2 stores chunk objects in the EU jurisdiction. Each chunk is encrypted by the Gateway with AES-256-GCM using session/checkpoint/index as additional authenticated data. The Gateway checks the plaintext SHA-256 before encryption and again after decryption. R2 conditional writes make chunk retries create-once. The Durable Object stores the checkpoint manifest transactionally and makes identical commit retries idempotent.
+- **Persistent checkpoint objects:** SQLite-backed Durable Objects store encrypted checkpoint chunks and manifests durably. Each chunk is encrypted by the Gateway with AES-256-GCM using session/checkpoint/index as additional authenticated data. The Gateway checks the plaintext SHA-256 before encryption and again after decryption. Conditional transactional writes make chunk retries create-once. The per-session object retains the current checkpoint plus an in-progress replacement; after commit, the previous checkpoint is deleted.
 - **Lease authority:** GROUP owns session leases. Worker acquire/renew/release requires a short-lived ES256 Worker JWT, and D1 binds the JWT JTI/registration epoch to the current Worker row. Gateway proxy validation uses a separate internal-only token over the Cloudflare Service Binding. See the GROUP repository's [Session Lease Fencing Contract](https://github.com/SYMBIOTYC/GROUP/blob/main/docs/cloud-pc-session-lease-contract.md).
 - **Windows adapter:** `windows/CloudPcCheckpoint.ps1` creates a workspace archive, splits it into bounded chunks, uploads and commits it, acquires a new lease on restore, downloads/decrypts/validates chunks, safely extracts into a staging directory, swaps the workspace, updates the Gateway route and optionally restarts locally configured processes.
 
@@ -28,7 +28,7 @@
 The checked-in `wrangler.jsonc` declares:
 - Worker `cloud-pc-session-gateway`, with workers.dev ingress and Preview URLs disabled.
 - SQLite-backed Durable Object class `SessionRouterObject`.
-- Private R2 binding `CHECKPOINTS` to bucket `symbiotyc-cloud-pc-checkpoints-eu`, jurisdiction `eu`.
+- A second SQLite-backed Durable Object class `CheckpointQuotaObject` provides a global hard quota. No R2 bucket or billing activation is required.
 - Service Binding `GROUP` to `symbiotyc-group-control-plane`.
 
 Before deployment, the same intended Cloudflare account must contain GROUP, the Gateway, the R2 bucket and Durable Object namespace. The R2 API in the currently inspected account context returned error 10042 until R2 is enabled in the Dashboard. No bucket has been created. The account must be selected explicitly because two connected Cloudflare profiles are both labeled “Primary”.
@@ -40,7 +40,7 @@ Configure these values through Cloudflare variables/secrets, never Git:
 - Cloudflare Access application: protect the exact Gateway workers.dev hostname; allow only the intended operators and the Windows service token. The Worker independently verifies `Cf-Access-Jwt-Assertion`; missing configuration fails closed.
 - Backend origin: set only the exact host suffix controlled by the authorized Windows tunnel. Never allow arbitrary hostnames or a broad public suffix.
 
-Keep old checkpoint encryption keys in `CHECKPOINT_ENCRYPTION_KEYS` while any snapshots encrypted with those key IDs remain. Change the active key ID only after adding the new key. Removing an old key makes its snapshots unreadable.
+Keep old checkpoint encryption keys in `CHECKPOINT_ENCRYPTION_KEYS` while any snapshots encrypted with those key IDs remain. Change the active key ID only after adding the new key. Removing an old key makes its snapshots unreadable. Storage is hard-capped at 1 GiB globally and 448 MiB per checkpoint (64 chunks × 7 MiB). Each session Durable Object retains the last committed checkpoint while its replacement uploads, so it needs at most 896 MiB during handoff. The global cap is intentionally conservative to stay within free-tier storage allowances.
 
 ## Windows execution
 
@@ -69,4 +69,4 @@ The Windows agent currently has no production Worker-JWT refresh/rotation endpoi
 
 GROUP production D1 currently has only migrations 0001–0003. Its 0004–0006 Worker Registry rollout remains HOLD. Migration 0008 and the new lease routes must not be deployed until those trust and migration gates are resolved. No production D1 migration, secret, Access policy, R2 bucket, Worker deployment, or route was changed by this PR.
 
-A successful GitHub Actions run proves code/tests only. Production acceptance still requires R2 activation, account selection, Access policy, secret handoff, GROUP migration/credential lifecycle, a real enrolled Windows Worker, two fresh heartbeat samples, lease-renewal testing and a real noVNC/WebSocket end-to-end cutover.
+A successful GitHub Actions run proves code/tests only. Production acceptance still requires account selection, Access policy, secret handoff, GROUP migration/credential lifecycle, a real enrolled Windows Worker, two fresh heartbeat samples, lease-renewal testing and a real noVNC/WebSocket end-to-end cutover.
