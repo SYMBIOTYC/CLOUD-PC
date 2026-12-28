@@ -1,0 +1,64 @@
+name: CLOUD-PC handoff controller
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_minutes:
+        description: Maximum worker lifetime before handoff
+        required: true
+        default: "300"
+        type: string
+      mode:
+        description: Worker action
+        required: true
+        default: "prepare"
+        type: choice
+        options:
+          - prepare
+          - start
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-pc-controller
+  cancel-in-progress: false
+
+jobs:
+  dispatch-windows-worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate request
+        shell: bash
+        env:
+          RUN_MINUTES: ${{ inputs.run_minutes }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_MINUTES" =~ ^[0-9]+$ ]]
+          (( RUN_MINUTES >= 1 && RUN_MINUTES <= 300 )) || {
+            echo "run_minutes must be between 1 and 300" >&2
+            exit 1
+          }
+
+      - name: Dispatch Windows-PC worker
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.WINDOWS_PC_DISPATCH_TOKEN }}
+          RUN_MINUTES: ${{ inputs.run_minutes }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN" || {
+            echo "Missing CLOUD-PC secret WINDOWS_PC_DISPATCH_TOKEN (repo-scoped token with Actions/contents permission on SYMBIOTYC/Windows-PC)." >&2
+            exit 1
+          }
+          payload="$(printf '{"event_type":"cloud_pc_handoff","client_payload":{"run_minutes":%s,"mode":"%s","controller_run_id":"%s"}}' "$RUN_MINUTES" "$MODE" "$GITHUB_RUN_ID")"
+          curl --fail-with-body --silent --show-error \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            https://api.github.com/repos/SYMBIOTYC/Windows-PC/dispatches \
+            -d "$payload"
+          echo "Dispatched cloud_pc_handoff to SYMBIOTYC/Windows-PC."
