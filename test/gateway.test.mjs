@@ -5,7 +5,7 @@ import net from "node:net";
 import { once } from "node:events";
 import { createGateway } from "../src/gateway.mjs";
 
-async function listen(server) {
+async function close(server) {\n  if (!server.listening) return;\n  server.closeAllConnections?.();\n  await new Promise(resolve => server.close(resolve));\n}\nasync function listen(server) {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   return server.address().port;
@@ -37,7 +37,7 @@ test("health reports stable gateway identity and active generation", async t => 
   const upstreamPort = await listen(upstream);
   const gateway = createGateway({ token: "test-secret", initialBackend: `http://127.0.0.1:${upstreamPort}` });
   const port = await listen(gateway.server);
-  t.after(() => { gateway.server.close(); upstream.close(); });
+  t.after(async () => { await Promise.all([close(gateway.server), close(upstream)]); });
   const result = await get(port, "/health");
   assert.equal(result.status, 200);
   assert.match(result.body, /"generation":1/);
@@ -49,7 +49,7 @@ test("backend switch affects new requests without changing gateway listener", as
   const ap = await listen(a), bp = await listen(b);
   const gateway = createGateway({ token: "test-secret", initialBackend: `http://127.0.0.1:${ap}` });
   const port = await listen(gateway.server);
-  t.after(() => { gateway.server.close(); a.close(); b.close(); });
+  t.after(async () => { await Promise.all([close(gateway.server), close(a), close(b)]); });
   assert.equal((await get(port)).body, "A");
   const response = await fetch(`http://127.0.0.1:${port}/admin/backend`, {
     method: "PUT", headers: { authorization: "Bearer test-secret", "content-type": "application/json" },
@@ -118,7 +118,7 @@ test("unhealthy replacement is rejected without changing the active backend", as
   const up = await listen(unhealthy);
   const gateway = createGateway({ token: "test-secret", initialBackend: `http://127.0.0.1:${ap}` });
   const port = await listen(gateway.server);
-  t.after(() => { gateway.server.close(); a.close(); unhealthy.close(); });
+  t.after(async () => { await Promise.all([close(gateway.server), close(a), close(unhealthy)]); });
   const response = await fetch(`http://127.0.0.1:${port}/admin/backend`, {
     method: "PUT", headers: { authorization: "Bearer test-secret", "content-type": "application/json" },
     body: JSON.stringify({ backend: `http://127.0.0.1:${up}`, expectedGeneration: 1 })
