@@ -34,3 +34,11 @@ For actual transparent failover, the planned design uses a persistent Session Ga
 - Do not upload VNC passwords, tokens, cookies, or private session data as artifacts.
 - Worker URLs are ephemeral and should be treated as sensitive.
 \n\n## P2 durable checkpoint prototype\n\nSee [P2 Durable Checkpoint Contract](docs/p2-durable-checkpoint.md). The implementation encrypts workspace files with AES-256-GCM, authenticates manifests, commits manifests atomically, validates hashes on restore, handles interrupted uploads/idempotency, and rejects stale worker generations. The included storage adapter contract is provider-neutral; tests use in-memory storage only. This does not snapshot Windows RAM or migrate live processes/VNC sockets.\n
+
+## Persistent Gateway, R2 checkpoints and Windows restore
+
+The implementation branch `p3/production-session-runtime` adds a Cloudflare Worker edge Gateway, Durable Object session router, encrypted chunked R2 checkpoint storage, GROUP Service Binding, and a PowerShell 7 Windows workspace snapshot/restore adapter. See [Production Session Runtime](docs/production-session-runtime.md).
+
+**Deployment is blocked, not claimed complete:** R2 is not enabled in the inspected Cloudflare account context; two connected Cloudflare accounts are both labeled Primary; Access app and secrets are not configured; GROUP production D1 still has only migrations 0001–0003 and its Worker Registry rollout is HOLD; Worker JWT refresh/rotation is not implemented. No Cloudflare resources, production secrets, D1 migrations, routes or deployments were changed.
+
+The adapter migrates workspace files and restarts configured processes. It does not migrate Windows RAM, kernel state, open process handles, or established VNC/WebSocket sessions.
