@@ -62,7 +62,8 @@ function environment(access, r2, routerStub) {
     ACCESS_TEAM_DOMAIN: "https://team.cloudflareaccess.com",
     ACCESS_AUD: "gateway-app",
     FETCH_ACCESS: access.fetch,
-    CHECKPOINT_ENCRYPTION_KEY: Buffer.alloc(32, 9).toString("base64"),
+    CHECKPOINT_ENCRYPTION_KEYS: JSON.stringify({ "key-1": Buffer.alloc(32, 9).toString("base64") }),
+    CHECKPOINT_ENCRYPTION_ACTIVE_KEY_ID: "key-1",
     CHECKPOINTS: r2,
     GROUP_INTERNAL_TOKEN: "g".repeat(48),
     GROUP: {
@@ -107,6 +108,7 @@ test("Gateway encrypts uploaded checkpoint chunks in R2 and decrypts verified ch
   const stored = [...r2.objects.values()][0];
   assert.notDeepEqual(stored.bytes, plaintext);
   assert.equal(stored.customMetadata.sha256, digest);
+  assert.equal(stored.customMetadata.keyId, "key-1");
 
   const download = await gateway.fetch(new Request(
     "https://gateway.example/v1/sessions/session-a/checkpoints/checkpoint-a/chunks/0",
