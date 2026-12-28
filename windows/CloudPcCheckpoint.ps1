@@ -1,30 +1,22 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)]
     [ValidateSet("Snapshot", "Restore")]
     [string] $Action,
 
-    [Parameter(Mandatory = $true)]
     [uri] $GatewayUrl,
 
-    [Parameter(Mandatory = $true)]
     [ValidatePattern("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
     [string] $SessionId,
 
-    [Parameter(Mandatory = $true)]
     [ValidatePattern("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
     [string] $CheckpointId,
 
-    [Parameter(Mandatory = $true)]
     [string] $WorkspacePath,
 
-    [Parameter(Mandatory = $true)]
     [string] $AccessClientId,
 
-    [Parameter(Mandatory = $true)]
     [securestring] $AccessClientSecret,
 
-    [Parameter(Mandatory = $true)]
     [securestring] $WorkerToken,
 
     [string] $WorkerId,
@@ -309,6 +301,10 @@ function Invoke-CloudPcRestore {
 }
 
 if ($MyInvocation.InvocationName -ne ".") {
+    if (-not $Action -or -not $GatewayUrl -or -not $SessionId -or -not $CheckpointId -or
+        -not $WorkspacePath -or -not $AccessClientId -or -not $AccessClientSecret -or -not $WorkerToken) {
+        throw "REQUIRED_PARAMETERS_MISSING"
+    }
     if ($Action -eq "Snapshot") { Invoke-CloudPcSnapshot }
     else { Invoke-CloudPcRestore }
 }
