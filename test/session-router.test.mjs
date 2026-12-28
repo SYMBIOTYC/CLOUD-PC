@@ -22,6 +22,26 @@ function storage() {
   };
 }
 
+async function addCheckpointChunk(router, checkpointId, index, sessionId = "session-a") {
+  const bytes = Buffer.from("chunk");
+  const ciphertext = Buffer.alloc(bytes.length + 16, 1);
+  return router.fetch(new Request(
+    `https://do.internal/_checkpoint/${checkpointId}/chunks/${index}?session=${sessionId}`,
+    {
+      method: "PUT",
+      headers: {
+        "x-chunk-sha256": "a".repeat(64),
+        "x-chunk-iv": "AAAAAAAAAAAAAAAA",
+        "x-chunk-key-id": "key-1",
+        "x-worker-id": "worker-a",
+        "x-lease-epoch": "4",
+        "x-chunk-bytes": String(bytes.length)
+      },
+      body: ciphertext
+    }
+  ));
+}
+
 function env({ valid = true, fetchImpl } = {}) {
   return {
     BACKEND_HOST_SUFFIXES: "workers.dev",
@@ -148,8 +168,9 @@ test("checkpoint manifest commits once and identical retries are idempotent", as
   const manifest = {
     schemaVersion: 1, sessionId: "session-a", checkpointId: "checkpoint-a",
     workerId: "worker-a", leaseEpoch: 4, archiveSha256: "a".repeat(64),
-    chunkCount: 2, encryption: "AES-256-GCM"
+    chunkCount: 1, chunkSize: 7 * 1024 * 1024, encryption: "AES-256-GCM"
   };
+  await addCheckpointChunk(router, "checkpoint-a", 0);
   const first = await router.fetch(new Request("https://do.internal/_checkpoint/commit?session=session-a", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify(manifest)
@@ -170,6 +191,7 @@ test("checkpoint manifest rejects a conflicting checkpoint id", async () => {
     workerId: "worker-a", leaseEpoch: 4, archiveSha256: "a".repeat(64),
     chunkCount: 2, encryption: "AES-256-GCM"
   };
+  await addCheckpointChunk(router, "checkpoint-a", 0);
   await router.fetch(new Request("https://do.internal/_checkpoint/commit?session=session-a", {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(base)
   }));
@@ -186,8 +208,9 @@ test("checkpoint manifest can be read after Durable Object hibernation", async (
   const manifest = {
     schemaVersion: 1, sessionId: "session-a", checkpointId: "checkpoint-a",
     workerId: "worker-a", leaseEpoch: 4, archiveSha256: "a".repeat(64),
-    chunkCount: 1, encryption: "AES-256-GCM"
+    chunkCount: 1, chunkSize: 7 * 1024 * 1024, encryption: "AES-256-GCM"
   };
+  await addCheckpointChunk(router, "checkpoint-a", 0);
   await router.fetch(new Request("https://do.internal/_checkpoint/commit?session=session-a", {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(manifest)
   }));
