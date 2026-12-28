@@ -2,6 +2,12 @@
 
 Cross-repository controller for the temporary Windows desktop in [SYMBIOTYC/Windows-PC](https://github.com/SYMBIOTYC/Windows-PC).
 
+## Session Continuity architecture
+
+See [Session Continuity Architecture](docs/session-continuity-architecture.md). The target design keeps one stable Session Gateway endpoint while Windows workers rotate through checkpoint → prepare → restore → validate → lease fence → route cutover → retire. It explicitly distinguishes application-level recovery from unsupported arbitrary RAM/process migration.
+
+**Status:** architecture defined; persistent gateway, durable checkpoint engine, GROUP-backed enrollment, Windows adapter and transparent cutover are not yet implemented or live-verified. No paid always-on infrastructure is provisioned.
+
 ## Current handoff path
 
 1. Run **Actions → CLOUD-PC handoff controller → Run workflow**.
@@ -15,11 +21,11 @@ Add repository Actions secret `WINDOWS_PC_DISPATCH_TOKEN` to this repository. It
 
 ## Important limits
 
-This is a **worker dispatcher**, not a live VM migration system. GitHub-hosted Windows runners are disposable and isolated. They do not expose a supported way to clone a running OS, transfer RAM/process state, preserve an active VNC TCP connection, or silently replace the machine underneath the same connection.
+This is currently a **worker dispatcher**, not a live VM migration system. GitHub-hosted Windows runners are disposable and isolated. They do not expose a supported way to clone a running OS, transfer RAM/process state, preserve an active VNC TCP connection, or silently replace the machine underneath the same connection.
 
-The current implementation can start a replacement worker and can later be extended to restore explicitly exported files/configuration. It does not yet transfer a complete desktop session, automatically perform a verified cutover, or guarantee continuous availability. The replacement runner receives a new temporary noVNC URL; the user must reconnect.
+The current implementation can start a replacement worker; it does not yet transfer a complete desktop session, automatically perform a verified cutover, or guarantee continuous availability. The replacement runner receives a new temporary noVNC URL; the user must reconnect.
 
-For actual transparent failover, use a persistent Windows host (self-hosted runner) with durable shared storage and a stable remote-desktop gateway/session broker. This repository does not provision paid infrastructure or change production secrets.
+For actual transparent failover, the planned design uses a persistent Session Gateway on an already-authorized host, with durable shared state and a session broker. The host and gateway are not currently provisioned or verified.
 
 ## Security
 
