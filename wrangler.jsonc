@@ -7,7 +7,7 @@
   "workers_dev": true,
   "preview_urls": false,
   "vars": {
-    "CHECKPOINT_GLOBAL_QUOTA_BYTES": "4294967296"
+    "CHECKPOINT_GLOBAL_QUOTA_BYTES": "1073741824"
   },
   "observability": {
     "enabled": true,
