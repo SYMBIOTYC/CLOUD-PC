@@ -32,7 +32,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$script:ChunkSize = 8MB
+$script:ChunkSize = 7MB
 
 function ConvertFrom-SecureStringToPlainText {
     param([Parameter(Mandatory = $true)][securestring] $Value)
@@ -88,7 +88,7 @@ function Split-FileIntoChunks {
                 Length = $read
             })
             $index++
-            if ($index -gt 512) { throw "CHECKPOINT_TOO_MANY_CHUNKS" }
+            if ($index -gt 64) { throw "CHECKPOINT_TOO_MANY_CHUNKS" }
         }
     }
     finally { $inputStream.Dispose() }
@@ -233,7 +233,7 @@ function Invoke-CloudPcRestore {
         $manifest = Invoke-RestMethod -Uri (Get-Endpoint "/checkpoints/$CheckpointId/manifest") -Method Get -Headers $headers
         if ($manifest.schemaVersion -ne 1 -or $manifest.sessionId -ne $SessionId -or
             $manifest.checkpointId -ne $CheckpointId -or $manifest.encryption -ne "AES-256-GCM" -or
-            $manifest.chunkCount -lt 1 -or $manifest.chunkCount -gt 512) {
+            $manifest.chunkCount -lt 1 -or $manifest.chunkCount -gt 64) {
             throw "CHECKPOINT_MANIFEST_INVALID"
         }
 
