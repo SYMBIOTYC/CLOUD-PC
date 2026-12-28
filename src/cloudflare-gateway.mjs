@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { requireCloudflareAccess } from "./cloudflare-access.mjs";
 import { SessionRouter } from "./session-router.mjs";
+import { CheckpointQuotaObject } from "./checkpoint-quota.mjs";
 
 const SESSION_PATH = /^\/v1\/sessions\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})(\/.*)?$/;
 const CHECKPOINT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -413,6 +414,7 @@ async function downloadChunk(request, env, sessionId, checkpointId, index, stub)
 }
 
 export class SessionRouterObject extends SessionRouter {}
+export { CheckpointQuotaObject };
 
 export default {
   async fetch(request, env) {
