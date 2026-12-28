@@ -208,7 +208,7 @@ test("Gateway encrypts uploaded checkpoint chunks in R2 and decrypts verified ch
 
 test("Gateway refuses checkpoint uploads without an Access assertion", async () => {
   const access = await makeAccess();
-  const env = environment(access, makeR2(), { async fetch() { return Response.json({}); } });
+  const env = environment(access, makeQuota(), { async fetch() { return Response.json({}); } });
   const response = await gateway.fetch(new Request(
     "https://gateway.example/v1/sessions/session-a/checkpoints/checkpoint-a/chunks/0",
     { method: "PUT", headers: { "x-cloud-pc-worker-id": "worker-a", "x-cloud-pc-lease-epoch": "4" }, body: "x" }
@@ -218,7 +218,7 @@ test("Gateway refuses checkpoint uploads without an Access assertion", async () 
 
 test("Gateway refuses checkpoint chunks with incorrect plaintext digest", async () => {
   const access = await makeAccess();
-  const env = environment(access, makeR2(), { async fetch() { return Response.json({}); } });
+  const env = environment(access, makeQuota(), { async fetch() { return Response.json({}); } });
   const response = await gateway.fetch(new Request(
     "https://gateway.example/v1/sessions/session-a/checkpoints/checkpoint-a/chunks/0",
     { method: "PUT", headers: headers(access, "0".repeat(64)), body: "tampered" }
@@ -229,19 +229,9 @@ test("Gateway refuses checkpoint chunks with incorrect plaintext digest", async 
 
 test("Gateway commit requires every encrypted chunk to belong to the current fenced lease", async () => {
   const access = await makeAccess();
-  const r2 = makeR2();
-  let manifest;
-  const stub = {
-    async fetch(request) {
-      const url = new URL(request.url);
-      if (url.pathname === "/_checkpoint/commit") {
-        manifest = await request.json();
-        return Response.json({ committed: true }, { status: 201 });
-      }
-      return Response.json({ error: "unexpected" }, { status: 404 });
-    }
-  };
-  const env = environment(access, r2, stub);
+  const quota = makeQuota();
+  const stub = makeSessionStub();
+  const env = environment(access, quota, stub);
   const data = Buffer.from("chunk");
   const digest = createHash("sha256").update(data).digest("hex");
   await gateway.fetch(new Request(
@@ -267,7 +257,7 @@ test("Gateway commit requires every encrypted chunk to belong to the current fen
 
 test("Gateway refuses proxy route promotion if GROUP rejects the Worker lease", async () => {
   const access = await makeAccess();
-  const env = environment(access, makeR2(), { async fetch() { return Response.json({}); } });
+  const env = environment(access, makeQuota(), { async fetch() { return Response.json({}); } });
   env.GROUP.fetch = async () => Response.json({ valid: false, error: "SESSION_LEASE_STALE" });
   const response = await gateway.fetch(new Request(
     "https://gateway.example/v1/sessions/session-a/route",
@@ -284,7 +274,7 @@ test("Gateway refuses proxy route promotion if GROUP rejects the Worker lease", 
 
 test("edge Gateway resolves the durable route, fences it through GROUP, and proxies HTTP", async () => {
   const access = await makeAccess();
-  const r2 = makeR2();
+  const quota = makeQuota();
   let forwarded;
   const route = {
     sessionId: "session-a", workerId: "worker-a", leaseEpoch: 4,
@@ -297,7 +287,7 @@ test("edge Gateway resolves the durable route, fences it through GROUP, and prox
       return Response.json({ active: true, generation: 9, route });
     }
   };
-  const env = environment(access, r2, stub);
+  const env = environment(access, quota, stub);
   env.FETCH_BACKEND = async request => {
     forwarded = request;
     return new Response("desktop", { status: 200 });
@@ -319,7 +309,7 @@ test("edge Gateway refuses to proxy when GROUP says the route lease is stale", a
     sessionId: "session-a", workerId: "worker-a", leaseEpoch: 4,
     backendUrl: "https://runner.workers.dev", generation: 9
   };
-  const env = environment(access, makeR2(), {
+  const env = environment(access, makeQuota(), {
     async fetch() { return Response.json({ active: true, generation: 9, route }); }
   });
   let backendCalled = false;
