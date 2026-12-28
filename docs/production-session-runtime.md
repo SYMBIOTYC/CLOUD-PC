@@ -18,7 +18,7 @@
 - `POST /v1/sessions/{session}/lease/renew` and `/release` — same identity requirements.
 - `PUT /v1/sessions/{session}/route` — compare-and-swap route promotion; requires current Worker JWT.
 - `GET /v1/sessions/{session}/status` — current route generation.
-- `PUT /v1/sessions/{session}/checkpoints/{checkpoint}/chunks/{index}` — encrypted R2 chunk upload; 8 MiB maximum per chunk, 512 chunks maximum.
+- `PUT /v1/sessions/{session}/checkpoints/{checkpoint}/chunks/{index}` — encrypted Durable Object chunk upload; 7 MiB maximum per chunk, 64 chunks maximum.
 - `POST /v1/sessions/{session}/checkpoints/{checkpoint}/commit` — verifies all chunks belong to the current lease and commits the manifest in Durable Object storage.
 - `GET /v1/sessions/{session}/checkpoints/{checkpoint}/manifest` and `/chunks/{index}` — restore only under a current GROUP lease.
 - `/v1/sessions/{session}/proxy/*` — HTTP/WebSocket proxy to the active backend.
@@ -31,7 +31,7 @@ The checked-in `wrangler.jsonc` declares:
 - A second SQLite-backed Durable Object class `CheckpointQuotaObject` provides a global hard quota. No R2 bucket or billing activation is required.
 - Service Binding `GROUP` to `symbiotyc-group-control-plane`.
 
-Before deployment, the same intended Cloudflare account must contain GROUP, the Gateway, the R2 bucket and Durable Object namespace. The R2 API in the currently inspected account context returned error 10042 until R2 is enabled in the Dashboard. No bucket has been created. The account must be selected explicitly because two connected Cloudflare profiles are both labeled “Primary”.
+The intended Cloudflare account is the one already hosting `symbiotyc-group-control-plane` and the Symbiotyc RemoteView Durable Object namespaces (account ID `8a7eca45979876a80ff1b2a3e82e3c4c`). The second connected account has no Durable Object namespaces. The Gateway Service Binding must be deployed in the GROUP account.
 
 Configure these values through Cloudflare variables/secrets, never Git:
 - Gateway vars: `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, and the narrow `BACKEND_HOST_SUFFIXES` allowlist for the Windows backend tunnel hostname.
@@ -67,6 +67,6 @@ This is a workspace checkpoint, not a Windows VM snapshot:
 
 The Windows agent currently has no production Worker-JWT refresh/rotation endpoint. The Worker credential contract is short-lived (five minutes), so a long-running agent cannot renew a 30-second session lease indefinitely until the independent Provisioner/enrollment/credential-refresh lifecycle is deployed and verified.
 
-GROUP production D1 currently has only migrations 0001–0003. Its 0004–0006 Worker Registry rollout remains HOLD. Migration 0008 and the new lease routes must not be deployed until those trust and migration gates are resolved. No production D1 migration, secret, Access policy, R2 bucket, Worker deployment, or route was changed by this PR.
+GROUP production D1 currently has only migrations 0001–0003. Its 0004–0006 Worker Registry rollout remains HOLD. Migration 0008 and the new lease routes must not be deployed until those trust and migration gates are resolved. No production D1 migration, secret, Access policy, Worker deployment, or route was changed by this PR.
 
 A successful GitHub Actions run proves code/tests only. Production acceptance still requires account selection, Access policy, secret handoff, GROUP migration/credential lifecycle, a real enrolled Windows Worker, two fresh heartbeat samples, lease-renewal testing and a real noVNC/WebSocket end-to-end cutover.
