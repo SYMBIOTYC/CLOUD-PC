@@ -50,4 +50,4 @@ CLOUD-PC's Gateway/checkpoint/restore contract applies to the disposable Windows
 
 Ubuntu hosts use [SYMBIOTYC/UBUNTU-TIME](https://github.com/SYMBIOTYC/UBUNTU-TIME) with Cloud-Compute Worker Registry, a separately enrolled host agent and Cloudflare Tunnel. UBUNTU-RUNNER remains disposable. Its rotation must not restart or replace the Ubuntu host, desktop, user services, persistent data, browser profile or integrations.
 
-Do not reuse the Windows GROUP lease contract or this Windows Gateway as a second Ubuntu lease authority. See the [Ubuntu continuity architecture](https://github.com/SYMBIOTYC/UBUNTU-TIME/blob/feature/ubuntu-time-host-agent/docs/session-continuity-architecture.md).
+Do not reuse the Windows GROUP lease contract or this Windows Gateway as a second Ubuntu lease authority. See the [Ubuntu continuity architecture](https://github.com/SYMBIOTYC/UBUNTU-TIME/blob/main/docs/session-continuity-architecture.md).
