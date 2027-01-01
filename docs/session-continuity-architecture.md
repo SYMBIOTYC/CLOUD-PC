@@ -1,5 +1,7 @@
 # Session Continuity Architecture
 
+> **Scope:** this design is for the Windows Cloud-PC product and its Windows-PC workers. It is not the lease, gateway or lifecycle contract for persistent Ubuntu servers. Ubuntu host continuity is documented in [SYMBIOTYC/UBUNTU-TIME](https://github.com/SYMBIOTYC/UBUNTU-TIME).
+
 Status: **architecture and control contract defined; runtime implementation and transparent cutover are not yet verified**.
 
 Date: 2026-12-28. Owners: `SYMBIOTYC/CLOUD-PC` (session gateway/orchestration), `SYMBIOTYC/Windows-PC` (Windows worker), Symbiotyc Cloud/GROUP (identity, admission, lifecycle and audit).
@@ -85,3 +87,16 @@ A first local Gateway prototype is available in [Draft PR #1](https://github.com
 
 **Cutover semantics:** existing WebSocket connections stay pinned to their original backend and are allowed to drain; new connections use the new backend after a successful health probe and generation-checked promotion. This preserves the client-to-gateway socket only if the gateway process itself remains alive. It does not transfer an existing noVNC/RFB protocol session to a different Windows machine or migrate process memory.
 \n\n## P2 durable checkpoint prototype (2026-12-28)\n\nThe integration branch `p1-p2/integrated-main` adds `src/checkpoint.mjs` and `test/checkpoint.test.mjs`, plus [P2 contract documentation](p2-durable-checkpoint.md). The prototype encrypts workspace files with AES-256-GCM, authenticates versioned manifests with HMAC-SHA-256, writes manifests last through an atomic `putIfAbsent` storage contract, verifies per-file size/SHA-256 during restore, cleans partial uploads, handles idempotent retries, and rejects stale generation writes through a lease-generation guard.\n\n**Verification boundary:** the storage adapter used by tests is in-memory. No durable cloud storage, key-management service, GROUP lease authority, Windows checkpoint/restore adapter, persistent Gateway host or production cutover is configured. This is workspace checkpointing, not Windows RAM/process migration or VNC TCP-session transfer. CI must pass before merge.\n
+
+## Product boundary: Ubuntu is separate
+
+The Windows worker replacement/checkpoint flow described in this file must not be copied onto persistent Ubuntu desktops as a Runner-rotation mechanism.
+
+The Ubuntu product uses:
+- persistent Ubuntu host and host-owned systemd services;
+- UBUNTU-TIME heartbeat agent and host lifecycle policy;
+- Cloud-Compute Worker Registry identity and host-presence lease;
+- Cloudflare Tunnel + dedicated Access policy for stable remote desktop ingress;
+- disposable UBUNTU-RUNNER jobs for CI/administrative operations only.
+
+Ubuntu Runner replacement must not restart or replace the host or user integrations. This Windows document and GROUP-backed lease adapter do not authorize an Ubuntu host transition.
