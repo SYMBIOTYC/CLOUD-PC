@@ -42,3 +42,12 @@ The implementation branch `p3/production-session-runtime` adds a Cloudflare Work
 **Deployment is blocked, not claimed complete:** the correct Cloudflare account (hosting GROUP and RemoteView) is identified, and the Gateway is configured for free-tier SQLite Durable Objects without R2. Cloudflare Access app/secrets are not configured; GROUP production D1 still has only migrations 0001–0003 and its Worker Registry rollout is HOLD; Worker JWT refresh/rotation is not implemented. No Cloudflare resources, production secrets, D1 migrations, routes or deployments were changed.
 
 The adapter migrates workspace files and restarts configured processes. It does not migrate Windows RAM, kernel state, open process handles, or established VNC/WebSocket sessions.
+
+
+## Scope boundary: Windows Cloud-PC vs persistent Ubuntu
+
+CLOUD-PC's Gateway/checkpoint/restore contract applies to the disposable Windows worker in SYMBIOTYC/Windows-PC. It is not the lifecycle authority for persistent Ubuntu servers.
+
+Ubuntu hosts use [SYMBIOTYC/UBUNTU-TIME](https://github.com/SYMBIOTYC/UBUNTU-TIME) with Cloud-Compute Worker Registry, a separately enrolled host agent and Cloudflare Tunnel. UBUNTU-RUNNER remains disposable. Its rotation must not restart or replace the Ubuntu host, desktop, user services, persistent data, browser profile or integrations.
+
+Do not reuse the Windows GROUP lease contract or this Windows Gateway as a second Ubuntu lease authority. See the [Ubuntu continuity architecture](https://github.com/SYMBIOTYC/UBUNTU-TIME/blob/feature/ubuntu-time-host-agent/docs/session-continuity-architecture.md).
